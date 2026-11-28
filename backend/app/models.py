@@ -49,6 +49,20 @@ class ScheduleTime(Base):
     time_of_day: Mapped[str]  # "HH:MM"
 
 
+class AIPlan(Base):
+    """A draft plan made by the assistant. Nothing becomes real until a caregiver approves it."""
+    __tablename__ = "ai_plans"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    household_id: Mapped[int] = mapped_column(ForeignKey("households.id"))
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    goal_text: Mapped[str]  # what the user typed
+    status: Mapped[str] = mapped_column(default="pending")  # pending/approved/rejected
+    plan_json: Mapped[str]  # the whole plan, saved as JSON text
+    created_at: Mapped[datetime]
+    decided_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"))
+    decided_at: Mapped[Optional[datetime]]
+
+
 class DoseLog(Base):
     """One dose on one day. All datetimes are stored as India time (IST)."""
     __tablename__ = "dose_logs"

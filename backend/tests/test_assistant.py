@@ -1,0 +1,398 @@
+﻿"""Tests for the assistant. The AI is faked, so no network and no API key are needed."""
+import httpx
+import pytest
+
+from app import assistant, llm
+from app import safety_rules as rules
+from app.models import Medicine, ScheduleTime
+# Shared helpers and fixtures (database, client, logged-in family) from the first test file
+from test_core import add_medicine, client, db, family, login, make_household  # noqa: F401
+
+
+# The real functions, saved before the fake AI replaces them (used by the llm tests below)
+real_extract, real_summary = llm.extract_medicines, llm.write_summary
+
+
+# ---------- Fake AI ----------
+
+def item(name, dose="10 mg", **extra):
+    """One medicine as the AI reader would return it."""
+    base = {"name_as_said": name, "generic_guess": None, "dose_text": dose, "pills_per_dose": None,
+            "times_per_day": None, "time_words": [], "purpose": None, "stock": None}
+    base.update(extra)
+    return base
+
+
+class FakeAI:
+    """Stands in for llm.py. Counts how often the AI is called."""
+    def __init__(self):
+        self.items = []
+        self.calls = 0
+        self.down = False
+
+    def extract(self, text):
+        self.calls += 1
+        if self.down:
+            raise llm.LLMUnavailable("down")
+        return self.items
+
+    def summary(self, facts):
+        if self.down:
+            raise llm.LLMUnavailable("down")
+        return "AI summary."
+
+
+@pytest.fixture(autouse=True)
+def ai(monkeypatch):
+    fake = FakeAI()
+    monkeypatch.setattr(llm, "extract_medicines", fake.extract)
+    monkeypatch.setattr(llm, "write_summary", fake.summary)
+    assistant.reset_state()
+    return fake
+
+
+def make_plan(client, headers, goal, items=None, ai=None):
+    if ai is not None and items is not None:
+        ai.items = items
+    r = client.post("/assistant/plan", json={"goal": goal}, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def flag_ids(plan):
+    return {f["rule_id"] for f in plan["flags"]}
+
+
+# ---------- Safety rules ----------
+
+def test_ibuprofen_with_telmisartan_gives_r1(client, family, ai):
+    plan = make_plan(client, family["elder"], "ibuprofen and telmisartan",
+                     [item("ibuprofen", "400 mg"), item("telmisartan", "40 mg")], ai)
+    assert "R1" in flag_ids(plan)
+    assert "R2" not in flag_ids(plan)
+    r1 = next(f for f in plan["flags"] if f["rule_id"] == "R1")
+    assert set(r1["applies_to"]) == {"ibuprofen", "telmisartan"}
+    assert plan["needs_acknowledgement"] is True
+
+
+def test_three_together_gives_r2(client, family, ai):
+    plan = make_plan(client, family["elder"], "ibuprofen telmisartan hydrochlorothiazide",
+                     [item("ibuprofen"), item("telmisartan"), item("hydrochlorothiazide")], ai)
+    assert {"R1", "R2"} <= flag_ids(plan)
+
+
+def test_vague_name_gives_r10(client, family, ai):
+    plan = make_plan(client, family["elder"], "I take a BP tablet", [item("BP tablet")], ai)
+    assert "R10" in flag_ids(plan)
+    assert plan["items"][0]["recognised"] is False
+
+
+def test_no_medicine_named_still_gives_a_plan_with_r10(client, family, ai):
+    plan = make_plan(client, family["elder"], "I want to be healthy", [], ai)
+    assert plan["items"] == [] and "R10" in flag_ids(plan)
+
+
+def test_missing_dose_gives_r11(client, family, ai):
+    plan = make_plan(client, family["elder"], "metformin twice a day", [item("metformin", None)], ai)
+    r11 = next(f for f in plan["flags"] if f["rule_id"] == "R11")
+    assert r11["applies_to"] == ["metformin"]
+
+
+def test_metformin_gets_with_food_and_a_precaution(client, family, ai):
+    plan = make_plan(client, family["elder"], "metformin", [item("metformin", "500 mg")], ai)
+    metformin = plan["items"][0]
+    assert metformin["with_food"] is True
+    assert "Take with or just after food to reduce stomach upset." in metformin["precautions"]
+
+
+def test_clash_with_a_medicine_already_in_the_list(client, family, ai):
+    add_medicine(client, family["carer"], name="Telmisartan", strength="40 mg")
+    plan = make_plan(client, family["elder"], "ibuprofen 400 mg", [item("ibuprofen", "400 mg")], ai)
+    assert "R1" in flag_ids(plan)
+    # The old medicine is not part of the new plan's items
+    assert [i["name_as_said"] for i in plan["items"]] == ["ibuprofen"]
+
+
+def test_five_medicines_give_info_flag_only(client, family, ai):
+    names = ["amlodipine", "metformin", "atorvastatin", "pantoprazole", "paracetamol"]
+    plan = make_plan(client, family["elder"], " ".join(names), [item(n, "10 mg") for n in names], ai)
+    assert flag_ids(plan) == {"R12"}
+    assert plan["flags"][0]["severity"] == "info"
+    assert plan["needs_acknowledgement"] is False
+
+
+def test_every_rule_text_is_safe():
+    for rule in rules.RULES:
+        assert rule["why"].endswith("doctor or pharmacist."), rule["id"]
+        text = (rule["title"] + rule["why"] + rule["question"]).lower()
+        for bad in ("stop ", "skip", "discontinue", "increase", "reduce the dose", " mg"):
+            assert bad not in text, (rule["id"], bad)
+
+
+def test_default_times():
+    times = lambda generic, per_day=None, words=None, others=(): rules.default_times(
+        generic, rules.DRUGS.get(generic), per_day, words, list(others))
+    assert times("amlodipine") == ["08:00"]
+    assert times("metformin", 2) == ["08:00", "20:00"]
+    assert times("metformin", 3) == ["08:00", "14:00", "20:00"]
+    assert times("metformin", 4) == ["07:00", "12:00", "17:00", "21:00"]
+    assert times("amlodipine", words=["night", "morning"]) == ["08:00", "21:00"]
+    assert times("levothyroxine") == ["06:30"]
+    assert times("atorvastatin") == ["21:00"]
+    assert times("calcium", others=["levothyroxine"]) == ["14:00"]
+    assert times("calcium") == ["08:00"]
+
+
+# ---------- Backup reader ----------
+
+def test_fallback_reader_works_when_ai_is_down(client, family, ai):
+    ai.down = True
+    goal = "I take metformin 500 mg twice daily and amlodipine in the morning, also ibuprofen"
+    plan = make_plan(client, family["elder"], goal)
+    assert plan["source"] == "fallback"
+    by_name = {i["name_as_said"].lower(): i for i in plan["items"]}
+    assert by_name["metformin"]["dose_text"] == "500 mg"
+    assert by_name["metformin"]["times"] == ["08:00", "20:00"]
+    assert by_name["amlodipine"]["times"] == ["08:00"]
+    assert "R1" in flag_ids(plan)  # the safety rules still work without the AI
+    assert "Nothing is saved until a caregiver taps Approve" in plan["summary"]
+    assert any(s["by"] == "app" and s["tool"] == "understand_goal" for s in plan["steps"])
+
+
+def test_ai_reply_with_made_up_medicine_is_ignored(client, family, ai):
+    plan = make_plan(client, family["elder"], "I take amlodipine",
+                     [item("amlodipine"), item("warfarin")], ai)  # warfarin was never said
+    assert [i["name_as_said"] for i in plan["items"]] == ["amlodipine"]
+
+
+def test_brand_name_needs_confirmation(client, family, ai):
+    plan = make_plan(client, family["elder"], "I take Telma 40",
+                     [item("Telma 40", "40 mg", generic_guess="telmisartan")], ai)
+    assert plan["items"][0]["generic_name"] == "telmisartan"
+    assert plan["items"][0]["confirm_text"] == "We read 'Telma 40' as telmisartan. Please confirm."
+
+
+def test_plan_has_all_parts(client, family, ai):
+    plan = make_plan(client, family["elder"], "amlodipine", [item("amlodipine", "5 mg")], ai)
+    for key in ("summary", "source", "items", "flags", "doctor_questions", "steps", "disclaimer"):
+        assert key in plan
+    assert plan["source"] == "ai" and plan["summary"] == "AI summary."
+    assert plan["status"] == "pending"
+    assert [s["tool"] for s in plan["steps"]][0] == "get_current_medicines"
+    assert plan["steps"][-1] == {"tool": "wait_for_approval", "by": "app",
+                                 "what": "Waiting for caregiver approval"}
+    assert "does not give medical advice" in plan["disclaimer"]
+
+
+# ---------- Approve flow ----------
+
+def flagged_plan(client, family, ai):
+    return make_plan(client, family["elder"], "ibuprofen and telmisartan",
+                     [item("ibuprofen", "400 mg"), item("telmisartan", "40 mg")], ai)
+
+
+def test_elder_cannot_approve_or_reject(client, family, ai):
+    plan = flagged_plan(client, family, ai)
+    for action in ("approve", "reject"):
+        r = client.post(f"/assistant/plans/{plan['id']}/{action}", json={"acknowledged": True},
+                        headers=family["elder"])
+        assert r.status_code == 403
+
+
+def test_flagged_plan_needs_acknowledgement(client, family, ai):
+    plan = flagged_plan(client, family, ai)
+    for body in ({}, {"acknowledged": False}):
+        r = client.post(f"/assistant/plans/{plan['id']}/approve", json=body, headers=family["carer"])
+        assert r.status_code == 400
+        assert r.json()["detail"] == ("Please confirm you will ask your doctor or "
+                                      "pharmacist about the flagged items.")
+    assert client.get("/medicines", headers=family["carer"]).json() == []  # nothing saved
+
+
+def test_approve_with_acknowledgement_creates_medicines_and_times(client, family, ai):
+    plan = make_plan(client, family["elder"], "metformin 500 mg twice daily, ibuprofen 400 mg",
+                     [item("metformin", "500 mg", times_per_day=2, purpose="Diabetes", stock=30),
+                      item("ibuprofen", "400 mg")], ai)
+    r = client.post(f"/assistant/plans/{plan['id']}/approve", json={"acknowledged": True},
+                    headers=family["carer"])
+    assert r.status_code == 200, r.text
+    assert [m["name"] for m in r.json()["created"]] == ["Metformin", "Ibuprofen"]
+
+    meds = {m["name"]: m for m in client.get("/medicines", headers=family["elder"]).json()}
+    assert meds["Metformin"]["times"] == ["08:00", "20:00"]
+    assert meds["Metformin"]["stock"] == 30 and meds["Metformin"]["purpose"] == "Diabetes"
+    assert meds["Metformin"]["with_food"] is True
+    assert meds["Ibuprofen"]["stock"] == 0 and meds["Ibuprofen"]["refill_threshold"] == 5
+    assert client.get(f"/assistant/plans/{plan['id']}", headers=family["elder"]).json()["status"] == "approved"
+
+
+def test_unflagged_plan_can_be_approved_without_acknowledgement(client, family, ai):
+    plan = make_plan(client, family["elder"], "amlodipine", [item("amlodipine", "5 mg")], ai)
+    assert plan["flags"] == []
+    r = client.post(f"/assistant/plans/{plan['id']}/approve", json={}, headers=family["carer"])
+    assert r.status_code == 200 and len(r.json()["created"]) == 1
+
+
+def test_cannot_approve_twice(client, family, ai):
+    plan = make_plan(client, family["elder"], "amlodipine", [item("amlodipine", "5 mg")], ai)
+    url = f"/assistant/plans/{plan['id']}/approve"
+    assert client.post(url, json={}, headers=family["carer"]).status_code == 200
+    assert client.post(url, json={}, headers=family["carer"]).status_code == 409
+    assert len(client.get("/medicines", headers=family["carer"]).json()) == 1  # not added twice
+    # and a decided plan cannot be rejected either
+    assert client.post(f"/assistant/plans/{plan['id']}/reject", headers=family["carer"]).status_code == 409
+
+
+def test_reject_saves_nothing(client, family, ai):
+    plan = make_plan(client, family["elder"], "amlodipine", [item("amlodipine", "5 mg")], ai)
+    assert client.post(f"/assistant/plans/{plan['id']}/reject", headers=family["carer"]).status_code == 200
+    assert client.get("/medicines", headers=family["carer"]).json() == []
+    assert client.get("/assistant/plans?status=pending", headers=family["carer"]).json() == []
+    assert len(client.get("/assistant/plans?status=rejected", headers=family["carer"]).json()) == 1
+
+
+def test_approve_skips_medicine_already_in_the_list(client, family, ai):
+    add_medicine(client, family["carer"], name="Amlodipine", strength="5 mg")
+    plan = make_plan(client, family["elder"], "amlodipine and metformin",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    r = client.post(f"/assistant/plans/{plan['id']}/approve", json={"acknowledged": True},
+                    headers=family["carer"]).json()
+    assert [m["name"] for m in r["created"]] == ["Metformin"]
+    assert r["skipped"][0]["name"] == "Amlodipine" and "Skipped 1" in r["message"]
+    assert len(client.get("/medicines", headers=family["carer"]).json()) == 2
+
+
+def test_other_household_cannot_see_or_decide_plans(db, client, family, ai):
+    plan = flagged_plan(client, family, ai)
+    make_household(db, "Other family", "Other Elder", "Other Carer")
+    other = login(client, "Other Carer", "2222")
+    assert client.get("/assistant/plans", headers=other).json() == []
+    assert client.get(f"/assistant/plans/{plan['id']}", headers=other).status_code == 404
+    r = client.post(f"/assistant/plans/{plan['id']}/approve", json={"acknowledged": True}, headers=other)
+    assert r.status_code == 404
+    assert client.post(f"/assistant/plans/{plan['id']}/reject", headers=other).status_code == 404
+
+
+# ---------- Cache and rate limit ----------
+
+def test_same_goal_reuses_plan_without_calling_ai_again(client, family, ai):
+    first = make_plan(client, family["elder"], "amlodipine", [item("amlodipine", "5 mg")], ai)
+    second = make_plan(client, family["elder"], "  Amlodipine ")  # same words, different spacing/case
+    assert ai.calls == 1
+    assert second["id"] == first["id"]
+    # Different words make a new plan
+    third_goal = make_plan(client, family["elder"], "metformin", [item("metformin", "500 mg")], ai)
+    assert ai.calls == 2 and third_goal["id"] != first["id"]
+
+
+def test_decided_plan_is_not_reused(client, family, ai):
+    first = make_plan(client, family["elder"], "amlodipine", [item("amlodipine", "5 mg")], ai)
+    client.post(f"/assistant/plans/{first['id']}/reject", headers=family["carer"])
+    second = make_plan(client, family["elder"], "amlodipine")
+    assert second["id"] != first["id"] and ai.calls == 2
+
+
+def test_rate_limit_is_ten_per_minute(client, family, ai):
+    ai.items = []
+    codes = [client.post("/assistant/plan", json={"goal": f"goal {n}"}, headers=family["elder"]).status_code
+             for n in range(11)]
+    assert codes == [200] * 10 + [429]
+
+
+# ---------- llm.py (no network: httpx is faked) ----------
+
+class FakeResponse:
+    def __init__(self, status, text=""):
+        self.status_code = status
+        self._text = text
+
+    def json(self):
+        return {"candidates": [{"content": {"parts": [{"text": self._text}]}}]}
+
+
+@pytest.fixture()
+def gemini(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-test-key")
+    monkeypatch.setenv("GEMINI_MODEL", "test-model")
+
+
+def test_llm_without_key_or_model_is_unavailable(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(llm.LLMUnavailable):
+        real_extract("amlodipine")
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    monkeypatch.setenv("GEMINI_MODEL", "")
+    with pytest.raises(llm.LLMUnavailable):
+        real_extract("amlodipine")
+
+
+def test_llm_reads_valid_json_and_key_goes_in_header(gemini, monkeypatch):
+    seen = {}
+
+    def fake_post(url, headers, json, timeout):
+        seen.update(url=url, headers=headers, timeout=timeout)
+        return FakeResponse(200, '{"medicines": [{"name_as_said": "Metformin", "dose_text": "500 mg"}]}')
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    result = real_extract("metformin 500 mg")
+    assert result[0]["name_as_said"] == "Metformin" and result[0]["times_per_day"] is None
+    assert "secret-test-key" not in seen["url"]  # never in the web address
+    assert seen["headers"]["x-goog-api-key"] == "secret-test-key" and seen["timeout"] == 15
+
+
+def test_llm_retries_once_then_gives_up(gemini, monkeypatch):
+    calls = []
+
+    def always_times_out(url, headers, json, timeout):
+        calls.append(1)
+        raise httpx.TimeoutException("slow")
+
+    monkeypatch.setattr(httpx, "post", always_times_out)
+    with pytest.raises(llm.LLMUnavailable) as error:
+        real_extract("amlodipine")
+    assert len(calls) == 2 and "secret-test-key" not in str(error.value)
+
+
+def test_llm_retry_can_succeed(gemini, monkeypatch):
+    replies = [FakeResponse(503), FakeResponse(200, '{"medicines": []}')]
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: replies.pop(0))
+    assert real_extract("hello") == []
+
+
+@pytest.mark.parametrize("bad_reply", [
+    "not json at all",
+    '{"medicines": [{"dose_text": "5 mg"}]}',                      # name missing
+    '{"medicines": [{"name_as_said": "x", "times_per_day": 9}]}',  # out of range
+    '{"something": "else"}',
+])
+def test_llm_rejects_invalid_replies(gemini, monkeypatch, bad_reply):
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: FakeResponse(200, bad_reply))
+    with pytest.raises(llm.LLMUnavailable):
+        real_extract("amlodipine")
+
+
+def test_summary_with_advice_is_rejected(gemini, monkeypatch):
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: FakeResponse(200, "You should increase your dose."))
+    with pytest.raises(llm.LLMUnavailable):
+        real_summary({"medicines_understood": 1})
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: FakeResponse(200, "One. Two. Three. Four. Five."))
+    with pytest.raises(llm.LLMUnavailable):
+        real_summary({})
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: FakeResponse(200, "I found 2 medicines. A caregiver must approve."))
+    assert real_summary({}).startswith("I found 2")
+
+
+def test_text_sent_to_ai_has_no_personal_data():
+    text = "I am Dadaji, call Riya on +91 98765 43210 or riya@example.com. I take amlodipine. " + "x" * 600
+    clean = llm.clean_goal_text(text, hide_names=["Dadaji", "Riya"])
+    assert len(clean) <= 500
+    for private in ("Dadaji", "Riya", "98765", "example.com"):
+        assert private not in clean
+    assert "amlodipine" in clean
+
+
+def test_family_names_are_hidden_from_the_ai(client, family, ai, monkeypatch):
+    sent = []
+    monkeypatch.setattr(llm, "extract_medicines", lambda text: sent.append(text) or [])
+    make_plan(client, family["elder"], "Carer says Elder takes amlodipine")
+    assert sent == ["[removed] says [removed] takes amlodipine"]

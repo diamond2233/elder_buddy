@@ -9,10 +9,10 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from . import services
+from . import assistant, services
 from .auth import authenticate, create_token, get_current_user, require_role
 from .database import Base, engine, get_db
-from .models import Medicine, ScheduleTime, User
+from .models import AIPlan, Medicine, ScheduleTime, User
 
 
 @asynccontextmanager
@@ -199,6 +199,47 @@ def dose_skip(dose_id: int, user: User = Depends(get_current_user), db: Session 
     dose = open_dose(db, dose_id, user)
     services.mark_skipped(db, dose)
     return services.dose_out(dose)
+
+
+# ---------- AI assistant (drafts a plan; a caregiver must approve) ----------
+
+class PlanRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=500)  # what the user typed
+
+
+class ApproveRequest(BaseModel):
+    acknowledged: bool = False  # "I will ask my doctor or pharmacist about the flagged items"
+
+
+@app.post("/assistant/plan")
+def make_plan(body: PlanRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return assistant.build_plan(db, user, body.goal)
+
+
+@app.get("/assistant/plans")
+def list_plans(status: Optional[str] = Query(None, pattern="^(pending|approved|rejected)$"),
+               user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = select(AIPlan).where(AIPlan.household_id == user.household_id)
+    if status:
+        query = query.where(AIPlan.status == status)
+    return [assistant.plan_out(p) for p in db.scalars(query.order_by(AIPlan.id.desc()))]
+
+
+@app.get("/assistant/plans/{plan_id}")
+def get_plan(plan_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return assistant.plan_out(assistant.get_plan(db, plan_id, user.household_id))
+
+
+@app.post("/assistant/plans/{plan_id}/approve")
+def approve_plan(plan_id: int, body: ApproveRequest = ApproveRequest(),
+                 user: User = Depends(require_role("caregiver")), db: Session = Depends(get_db)):
+    return assistant.approve_plan(db, user, plan_id, body.acknowledged)
+
+
+@app.post("/assistant/plans/{plan_id}/reject")
+def reject_plan(plan_id: int, user: User = Depends(require_role("caregiver")),
+                db: Session = Depends(get_db)):
+    return assistant.reject_plan(db, user, plan_id)
 
 
 @app.get("/stats/adherence")

@@ -1,0 +1,312 @@
+"""The assistant pipeline: words -> draft plan -> safety rules -> saved as 'pending'.
+
+The AI only READS the words and WRITES a summary. The safety flags come from
+safety_rules.py. Nothing becomes a real medicine until a caregiver approves.
+"""
+import json
+import re
+import threading
+import time
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import llm, services
+from . import safety_rules as rules
+from .models import AIPlan, Medicine, ScheduleTime, User
+
+DISCLAIMER = ("Saathi does not give medical advice. "
+              "This is a draft to discuss with your doctor or pharmacist.")
+TIMES_NOTE = "These times are only suggestions. Please check them before you approve."
+ACK_MESSAGE = "Please confirm you will ask your doctor or pharmacist about the flagged items."
+
+# ---------- Rate limit and cache (kept in memory; they reset when the server restarts) ----------
+
+RATE_LIMIT = 10        # plan requests ...
+RATE_WINDOW = 60       # ... per this many seconds, per household
+CACHE_SECONDS = 600    # same goal text within 10 minutes reuses the last plan
+
+_lock = threading.Lock()
+_requests = {}  # household id -> times of recent requests
+_cache = {}     # (household id, goal text) -> (time, plan id)
+
+
+def reset_state():
+    """Clear the rate limit and cache (used by tests)."""
+    with _lock:
+        _requests.clear()
+        _cache.clear()
+
+
+def _too_many_requests(household_id):
+    """Count this request. Returns True if the household did too many in the last minute."""
+    now = time.time()
+    with _lock:
+        recent = [t for t in _requests.get(household_id, []) if now - t < RATE_WINDOW]
+        if len(recent) >= RATE_LIMIT:
+            _requests[household_id] = recent
+            return True
+        recent.append(now)
+        _requests[household_id] = recent
+        return False
+
+
+# ---------- Backup reader (no AI): looks for known medicine names and a few words ----------
+
+FREQUENCY_WORDS = [("four times", 4), ("thrice", 3), ("three times", 3),
+                   ("twice", 2), ("once", 1), ("daily", 1)]
+DOSE = r"(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|units?))"
+
+
+def _how_often(words_text):
+    """Read 'twice', 'morning' and similar words. Returns (times per day or None, time words)."""
+    per_day = next((n for word, n in FREQUENCY_WORDS if word in words_text), None)
+    words = [w for w in rules.TIME_WORDS if re.search(rf"\b{w}\b", words_text)]
+    return per_day, words
+
+
+def keyword_reader(text):
+    """Find known medicine names in the text. Same output shape as the AI reader."""
+    found = []
+    for clause in re.split(r"[,;.\n]+", text):  # work on one part of the sentence at a time
+        lower = clause.lower()
+        hits = list(re.finditer(r"\b(" + "|".join(rules.DRUGS) + r")\b", lower))
+        # Each medicine reads the words after its name, up to the next medicine name
+        info = []
+        for n, hit in enumerate(hits):
+            end = hits[n + 1].start() if n + 1 < len(hits) else len(lower)
+            segment = lower[hit.end():end]
+            info.append(_how_often(segment))
+        if len(hits) == 1 and info[0] == (None, []):  # only one medicine: use the whole part
+            info[0] = _how_often(lower)
+        # "metformin and amlodipine twice daily": a name followed only by "and" shares the next words
+        for n in range(len(hits) - 2, -1, -1):
+            gap = re.sub(DOSE, "", lower[hits[n].end():hits[n + 1].start()])
+            if info[n] == (None, []) and re.fullmatch(r"\W*(and|&)?\W*", gap):
+                info[n] = info[n + 1]
+
+        for hit, (per_day, words) in zip(hits, info):
+            name = hit.group(1)
+            # A dose right after the name ("metformin 500 mg") or right before it ("500 mg metformin")
+            dose = (re.search(rf"\b{name}\b\W{{0,3}}{DOSE}", lower)
+                    or re.search(rf"{DOSE}\s*(?:of\s+)?\b{name}\b", lower))
+            found.append({
+                "name_as_said": clause[hit.start():hit.end()],
+                "generic_guess": None,
+                "dose_text": dose.group(1).strip() if dose else None,
+                "pills_per_dose": None, "times_per_day": per_day, "time_words": words,
+                "purpose": None, "stock": None,
+            })
+    return found
+
+
+# ---------- Small helpers ----------
+
+def _plural(n, word):
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def template_summary(n_items, n_ask):
+    """Fixed sentences used when the AI is not available."""
+    if n_items:
+        first = f"I found {_plural(n_items, 'medicine')} in what you wrote."
+    else:
+        first = "I could not find a medicine name. Please type the real medicine names."
+    if n_ask:
+        second = f"There {'is' if n_ask == 1 else 'are'} {_plural(n_ask, 'thing')} to ask your doctor or pharmacist."
+    else:
+        second = "My simple checks found nothing to ask about, but they only cover common medicines."
+    return f"{first} {second} Nothing is saved until a caregiver taps Approve."
+
+
+def _existing_entry(med):
+    """A medicine already in the household, in the shape the rules expect."""
+    generic = rules.lookup_generic(med.name)
+    return {"name": med.name, "generic": generic, "group": rules.DRUGS.get(generic),
+            "dose_text": med.strength, "existing": True}
+
+
+def plan_out(row: AIPlan) -> dict:
+    """A saved plan as the app sees it."""
+    return {"id": row.id, "status": row.status, "created_at": row.created_at.isoformat(),
+            "goal": row.goal_text, **json.loads(row.plan_json)}
+
+
+def get_plan(db: Session, plan_id: int, household_id: int) -> AIPlan:
+    """Find a plan, but only in this household."""
+    row = db.get(AIPlan, plan_id)
+    if row is None or row.household_id != household_id:
+        raise HTTPException(404, "Plan not found")
+    return row
+
+
+# ---------- Build a plan ----------
+
+def build_plan(db: Session, user: User, goal_text: str) -> dict:
+    goal = " ".join(goal_text.split())[:llm.MAX_GOAL_CHARS]
+
+    # Same household + same words within 10 minutes: reuse the last plan (no AI call)
+    key = (user.household_id, goal.lower())
+    with _lock:
+        hit = _cache.get(key)
+    if hit and time.time() - hit[0] < CACHE_SECONDS:
+        old = db.get(AIPlan, hit[1])
+        if old and old.status == "pending":
+            return plan_out(old)
+
+    if _too_many_requests(user.household_id):
+        raise HTTPException(429, "Too many requests. Please wait a minute and try again.")
+
+    steps = []
+
+    # a) What the household already takes (so clashes with old medicines are caught too)
+    existing = db.scalars(select(Medicine).where(
+        Medicine.household_id == user.household_id, Medicine.active == True)).all()  # noqa: E712
+    steps.append({"tool": "get_current_medicines", "by": "app",
+                  "what": f"Looked at the {_plural(len(existing), 'medicine')} already in your list."})
+
+    # b) Understand the words: AI first, keyword reader if the AI is not available.
+    #    Names of family members are removed before anything is sent to the AI.
+    family = db.scalars(select(User.name).where(User.household_id == user.household_id)).all()
+    safe_text = llm.clean_goal_text(goal, hide_names=family)
+    try:
+        raw = llm.extract_medicines(safe_text)
+        source = "ai"
+        # Keep only medicines that really appear in the text (guards against made-up ones)
+        wanted = " ".join(safe_text.lower().split())
+        kept = [r for r in raw if " ".join(r["name_as_said"].lower().split()) in wanted]
+        dropped = len(raw) - len(kept)
+        raw = kept
+        what = f"The AI read your words and found {_plural(len(raw), 'medicine')}."
+        if dropped:
+            what += f" {_plural(dropped, 'item')} not found in your words {'was' if dropped == 1 else 'were'} ignored."
+        steps.append({"tool": "understand_goal", "by": "ai", "what": what})
+    except llm.LLMUnavailable:
+        raw = keyword_reader(safe_text)
+        source = "fallback"
+        steps.append({"tool": "understand_goal", "by": "app",
+                      "what": f"The AI was not available, so a simple keyword reader found {_plural(len(raw), 'medicine')}."})
+
+    # c) Match each name to the known-medicine list
+    items = []
+    for r in raw:
+        name = r["name_as_said"].strip()
+        generic = rules.lookup_generic(name)
+        confirm = None
+        if generic is None:  # maybe the AI knows the generic name of a brand
+            generic = rules.lookup_generic(r.get("generic_guess"))
+            if generic:
+                confirm = f"We read '{name}' as {generic}. Please confirm."
+        items.append({"name_as_said": name, "generic_name": generic, "recognised": generic is not None,
+                      "dose_text": r.get("dose_text"), "pills_per_dose": r.get("pills_per_dose"),
+                      "purpose": r.get("purpose"), "stock": r.get("stock"), "confirm_text": confirm,
+                      "_per_day": r.get("times_per_day"), "_words": r.get("time_words")})
+    known = sum(1 for i in items if i["recognised"])
+    steps.append({"tool": "match_medicines", "by": "rules",
+                  "what": f"Matched {known} of {_plural(len(items), 'name')} to the list of known medicines."})
+
+    # d) Safety rules (plain code) on new + existing medicines
+    check_items = [_existing_entry(m) for m in existing]
+    check_items += [{"name": i["name_as_said"], "generic": i["generic_name"],
+                     "group": rules.DRUGS.get(i["generic_name"]), "dose_text": i["dose_text"],
+                     "existing": False} for i in items]
+    flags = rules.check_plan(check_items)
+    n_ask = sum(1 for f in flags if f["severity"] == "ask_doctor")
+    steps.append({"tool": "check_safety_rules", "by": "rules",
+                  "what": f"Checked a fixed rules table. {_plural(n_ask, 'item')} to ask your doctor or pharmacist about."})
+
+    # e) Suggested times and short precautions
+    all_generics = [c["generic"] for c in check_items if c["generic"]]
+    for item in items:
+        group = rules.DRUGS.get(item["generic_name"])
+        item["times"] = rules.default_times(item["generic_name"], group, item.pop("_per_day"),
+                                            item.pop("_words"), all_generics)
+        item["precautions"], item["with_food"] = rules.precautions_for(group, item["generic_name"])
+    steps.append({"tool": "suggest_times_and_precautions", "by": "rules",
+                  "what": "Suggested times and added short precautions."})
+
+    # f) A short summary: AI if it is working, otherwise a fixed sentence
+    summary = template_summary(len(items), n_ask)
+    by = "app"
+    if source == "ai":  # if the AI just failed, do not wait for it a second time
+        facts = {"medicines_understood": len(items), "items_to_ask_doctor": n_ask,
+                 "flag_titles": [f["title"] for f in flags], "needs_caregiver_approval": True}
+        try:
+            summary = llm.write_summary(facts)
+            by = "ai"
+        except llm.LLMUnavailable:
+            pass
+    steps.append({"tool": "write_summary", "by": by,
+                  "what": "Wrote a short summary." if by == "ai" else "Used a fixed summary sentence."})
+
+    # g) Save the draft. It stays 'pending' until a caregiver decides.
+    steps.append({"tool": "wait_for_approval", "by": "app", "what": "Waiting for caregiver approval"})
+    plan = {
+        "summary": summary, "source": source, "items": items, "flags": flags,
+        "doctor_questions": list(dict.fromkeys(f["question_for_doctor"] for f in flags)),
+        "needs_acknowledgement": n_ask > 0, "times_note": TIMES_NOTE,
+        "steps": steps, "disclaimer": DISCLAIMER,
+    }
+    row = AIPlan(household_id=user.household_id, created_by=user.id, goal_text=goal,
+                 status="pending", plan_json=json.dumps(plan), created_at=services.now_ist())
+    db.add(row)
+    db.commit()
+    with _lock:
+        _cache[key] = (time.time(), row.id)
+    return plan_out(row)
+
+
+# ---------- Approve / reject ----------
+
+def _pending_plan(db, plan_id, user):
+    row = get_plan(db, plan_id, user.household_id)
+    if row.status != "pending":
+        raise HTTPException(409, f"This plan is already {row.status}")
+    return row
+
+
+def approve_plan(db: Session, user: User, plan_id: int, acknowledged: bool) -> dict:
+    """Turn a pending plan into real medicines. Only after a human says yes."""
+    row = _pending_plan(db, plan_id, user)
+    plan = json.loads(row.plan_json)
+    if any(f["severity"] == "ask_doctor" for f in plan["flags"]) and not acknowledged:
+        raise HTTPException(400, ACK_MESSAGE)
+
+    taken_names = {m.name.lower() for m in db.scalars(select(Medicine).where(
+        Medicine.household_id == user.household_id, Medicine.active == True))}  # noqa: E712
+    created, skipped = [], []
+    for item in plan["items"]:
+        name = item["name_as_said"].strip()
+        name = name[:1].upper() + name[1:]
+        if name.lower() in taken_names:  # same name already in the list: do not add it twice
+            skipped.append({"name": name, "reason": "Already in your medicine list"})
+            continue
+        med = Medicine(
+            household_id=user.household_id, name=name, strength=item["dose_text"] or "",
+            purpose=item["purpose"] or "", pills_per_dose=item["pills_per_dose"] or 1,
+            stock=item["stock"] or 0, refill_threshold=5, with_food=item["with_food"],
+            times=[ScheduleTime(time_of_day=t) for t in item["times"]])
+        db.add(med)
+        taken_names.add(name.lower())
+        created.append(med)
+
+    row.status = "approved"
+    row.decided_by = user.id
+    row.decided_at = services.now_ist()
+    db.commit()
+    message = f"Saved {_plural(len(created), 'medicine')}."
+    if skipped:
+        message += f" Skipped {len(skipped)} already in your list."
+    return {"plan_id": row.id, "status": row.status, "message": message, "skipped": skipped,
+            "created": [{"id": m.id, "name": m.name, "strength": m.strength,
+                         "times": [t.time_of_day for t in m.times]} for m in created]}
+
+
+def reject_plan(db: Session, user: User, plan_id: int) -> dict:
+    row = _pending_plan(db, plan_id, user)
+    row.status = "rejected"
+    row.decided_by = user.id
+    row.decided_at = services.now_ist()
+    db.commit()
+    return {"plan_id": row.id, "status": row.status, "message": "Plan rejected. Nothing was saved."}
