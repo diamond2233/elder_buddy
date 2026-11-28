@@ -34,13 +34,18 @@ Saathi.start("today", function (main, me) {
   // ---------- Loading and drawing ----------
 
   let neededMeds = [];   // "only when needed" medicines
+  let medicineCount = -1;  // how many medicines the family has (-1 = not known yet)
   const justSaved = {};  // medicine id -> when "I took one" was saved (shows "Saved" for a few seconds)
 
   async function load() {
     try {
       const doses = await api("/today");
       // The medicines list gives us the "When needed" ones. If it fails, keep what we had.
-      try { neededMeds = (await api("/medicines")).filter(function (m) { return m.as_needed; }); } catch (e2) { if (e2.status === 401) return; }
+      try {
+        const meds = await api("/medicines");
+        medicineCount = meds.length;
+        neededMeds = meds.filter(function (m) { return m.as_needed; });
+      } catch (e2) { if (e2.status === 401) return; }
       clear(errorBox);
       draw(doses);
       drawNeeded();
@@ -61,10 +66,20 @@ Saathi.start("today", function (main, me) {
 
     clear(list);
     if (!doses.length) {
-      list.appendChild(el("div", { class: "card empty" }, [
-        el("p", { text: "No medicines for today." }),
-        el("p", { class: "small", text: "Your caregiver can add medicines on the Medicines page." }),
-      ]));
+      if (medicineCount === 0) {  // a brand new family: nothing added yet
+        const isCaregiver = me.role === "caregiver";
+        list.appendChild(el("div", { class: "card stack" }, [
+          el("h2", { text: "No medicines yet" }),
+          el("p", { text: isCaregiver ? "Add one or ask the Assistant." : "Your caregiver can add them." }),
+          isCaregiver ? el("a", { class: "btn btn-big", href: "medicines.html", text: "Add a medicine" }) : null,
+          isCaregiver ? el("a", { class: "btn btn-secondary", href: "assistant.html", text: "Ask Saathi" }) : null,
+        ]));
+      } else {
+        list.appendChild(el("div", { class: "card empty" }, [
+          el("p", { text: "No medicines are due today." }),
+          el("p", { class: "small", text: "Your caregiver can add medicines on the Medicines page." }),
+        ]));
+      }
       return;
     }
     doses.forEach(function (dose) { list.appendChild(doseCard(dose)); });

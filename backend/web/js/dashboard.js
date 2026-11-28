@@ -86,6 +86,14 @@ Saathi.start("dashboard", function (main, me) {
       const meds = await api("/medicines");
       const low = meds.filter(function (m) { return m.low_stock; });
       clear(stock.body);
+      if (!meds.length) {  // a brand new family: nothing added yet
+        stock.body.appendChild(el("div", { class: "stack" }, [
+          el("p", { text: "No medicines yet. Add one or ask the Assistant." }),
+          el("a", { class: "btn", href: "medicines.html", text: "Add a medicine" }),
+          el("a", { class: "btn btn-secondary", href: "assistant.html", text: "Ask Saathi" }),
+        ]));
+        return;
+      }
       if (!low.length) {
         stock.body.appendChild(el("p", { text: "Nothing to refill right now." }));
         return;

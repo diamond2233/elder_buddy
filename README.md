@@ -80,7 +80,16 @@ Install **Expo Go** on an Android phone (same Wi-Fi as the PC) and scan the QR c
 | Dadaji | 1111 | Elder | Today, Medicines, Ask Saathi, Profile |
 | Riya | 2222 | Caregiver | Home (dashboard), Today, Medicines, Ask Saathi, Profile |
 
-These are demo logins only.
+These are demo logins only. They belong to the "Sharma family", which `seed.py` fills with demo data.
+
+## Sign up (a new family)
+
+A new family can make its own account. On the login screen tap **New family? Create account**, then type a family name, your name and a **4-digit PIN** (twice), and tap **Create account**. You are logged in at once.
+
+- The sign-up makes a **new, empty family** and one **caregiver** (you). It never contains the demo data, and it cannot see the Sharma family's data. Start with **Add a medicine** or **Ask Saathi**.
+- Login finds you by **name alone**, so a name can only be used once (capital letters do not matter). If it is taken, the app says "That name is taken. Try another."
+- Behind the button is `POST /auth/register` with `{family_name, name, pin}`. It answers like login (a token). It allows 5 tries a minute from one address.
+- Not built yet: adding an elder's own login to a family. For now an elder login exists only for the demo family.
 
 ## Tech stack
 

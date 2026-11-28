@@ -1,4 +1,5 @@
 import mimetypes
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -10,13 +11,13 @@ from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from . import assistant, services
-from .auth import authenticate, create_token, get_current_user, login_limiter, require_role
+from .auth import authenticate, create_token, get_current_user, hash_pin, login_limiter, register_limiter, require_role
 from .database import Base, add_missing_columns, create_indexes, engine, get_db
-from .models import AIPlan, Medicine, ScheduleTime, User
+from .models import AIPlan, Household, Medicine, ScheduleTime, User
 from .settings import ALLOWED_ORIGINS, IS_PRODUCTION, cors_origins
 
 
@@ -64,6 +65,45 @@ def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db: Ses
         raise HTTPException(401, "Wrong name or PIN", headers={"WWW-Authenticate": "Bearer"})
     login_limiter.reset(address, form.username)
     return {"access_token": create_token(user), "token_type": "bearer"}
+
+
+class RegisterIn(BaseModel):
+    family_name: str
+    name: str
+    pin: str
+
+
+def check_signup(body: RegisterIn):
+    """Check the sign-up form. Returns (family name, user name, pin) cleaned up, or raises a plain-words error."""
+    family_name = " ".join(body.family_name.split())
+    name = " ".join(body.name.split())
+    if not 2 <= len(family_name) <= 40:
+        raise HTTPException(422, "The family name must be 2 to 40 characters.")
+    if not 2 <= len(name) <= 30:
+        raise HTTPException(422, "Your name must be 2 to 30 characters.")
+    if not re.fullmatch(r"[0-9]{4}", body.pin):  # exactly 4 plain digits
+        raise HTTPException(422, "The PIN must be exactly 4 digits.")
+    return family_name, name, body.pin
+
+
+@app.post("/auth/register", status_code=201)
+def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
+    """A new family signs up: makes a new, EMPTY household and one caregiver, and logs them in.
+    Login finds users by name alone, so a name can only be used once (capital letters do not matter)."""
+    address = request.client.host if request.client else "unknown"
+    register_limiter.check(address, "register")          # 429 after 5 tries in a minute
+    register_limiter.record_failure(address, "register")  # (every try counts)
+    family_name, name, pin = check_signup(body)
+    taken = db.scalar(select(User.id).where(func.lower(User.name) == name.lower()))
+    if taken is not None:
+        raise HTTPException(409, "That name is taken. Try another.")
+    household = Household(name=family_name)
+    db.add(household)
+    db.flush()  # gives the household its id
+    user = User(household_id=household.id, name=name, role="caregiver", pin_hash=hash_pin(pin))
+    db.add(user)
+    db.commit()
+    return {"access_token": create_token(user), "token_type": "bearer"}  # the same answer as login
 
 
 @app.get("/me")

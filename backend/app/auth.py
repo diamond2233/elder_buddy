@@ -89,6 +89,8 @@ class LoginLimiter:
 
 
 login_limiter = LoginLimiter()
+# Sign-up: at most 5 tries a minute from one address. Every try counts (not only failures).
+register_limiter = LoginLimiter()
 
 
 # ---------- Login and tokens ----------

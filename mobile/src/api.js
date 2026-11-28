@@ -67,6 +67,17 @@ export async function login(name, pin) {
   }
 }
 
+// A new family signs up (POST /auth/register). The server makes the family and a caregiver and
+// answers like login does. Its error sentences (like "That name is taken. Try another.") come through as they are.
+export async function register(familyName, name, pin) {
+  const data = await send("/auth/register", {
+    method: "POST",
+    body: JSON.stringify({ family_name: familyName, name: name, pin: pin }),
+    headers: { "Content-Type": "application/json" },
+  });
+  return data.access_token;
+}
+
 // Who is logged in? Returns { id, name, role, household }.
 export async function me(token) {
   return send("/me", { token });
