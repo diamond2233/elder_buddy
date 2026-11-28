@@ -32,5 +32,5 @@ In memory only (reset on restart). The same household and the same words within 
 - **Demo-level rules for a small set of common medicines, not a medical device.** A real product would license a drug database and have every rule reviewed by a pharmacist.
 - Unknown medicines are not checked at all; the plan says so (R10).
 - The AI can misread a brand name. We show "We read X as Y. Please confirm" but a person must notice it.
-- "When needed" medicines (like a pain tablet taken only when the knee hurts) still get a daily suggested time; the caregiver can fix or remove it after approval (PATCH or DELETE on the medicine).
+- "Only when needed" medicines (like a pain tablet taken when the knee hurts) are spotted from the words ("when needed", "as needed", "if needed", "PRN", "SOS", "when my knee hurts"). They get no times and no reminders, and the plan says "Only when needed. No reminders." The AI sets a flag for this, and a plain word check next to the medicine name backs it up. If both miss it, the medicine gets a suggested time, and the caregiver can change it after approval. The safety rules still check these medicines.
 - Doses are never suggested. If none was typed, the plan says so (R11).

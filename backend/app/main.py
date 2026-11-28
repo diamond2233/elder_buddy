@@ -15,14 +15,16 @@ from sqlalchemy.orm import Session
 
 from . import assistant, services
 from .auth import authenticate, create_token, get_current_user, require_role
-from .database import Base, engine, get_db
+from .database import Base, add_missing_columns, engine, get_db
 from .models import AIPlan, Medicine, ScheduleTime, User
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create the tables when the server starts (does nothing if they exist)
+    # Create the tables when the server starts (does nothing if they exist),
+    # then add any column an older database is missing
     Base.metadata.create_all(engine)
+    add_missing_columns(engine)
     yield
 
 
@@ -81,6 +83,7 @@ class MedicineIn(BaseModel):
     stock: int = Field(default=0, ge=0)
     refill_threshold: int = Field(default=5, ge=0)
     with_food: bool = False
+    as_needed: bool = False  # "only when needed": no times, no reminders
     times: list[str] = []
 
     @field_validator("times")
@@ -98,6 +101,7 @@ class MedicineUpdate(BaseModel):
     stock: Optional[int] = Field(default=None, ge=0)
     refill_threshold: Optional[int] = Field(default=None, ge=0)
     with_food: Optional[bool] = None
+    as_needed: Optional[bool] = None
     times: Optional[list[str]] = None
 
     @field_validator("times")
@@ -106,14 +110,24 @@ class MedicineUpdate(BaseModel):
         return clean_times(v) if v is not None else None
 
 
-def medicine_out(m: Medicine) -> dict:
+def medicine_out(m: Medicine, last_taken=None) -> dict:
+    """last_taken: when an "only when needed" medicine was last taken (a datetime), if known."""
     return {
         "id": m.id, "name": m.name, "strength": m.strength, "purpose": m.purpose,
         "pills_per_dose": m.pills_per_dose, "stock": m.stock,
         "refill_threshold": m.refill_threshold, "with_food": m.with_food,
+        "as_needed": m.as_needed,
         "times": [t.time_of_day for t in m.times],
         "low_stock": m.stock <= m.refill_threshold,
+        # only for "only when needed" medicines; None if it was never taken
+        "last_taken_at": last_taken.isoformat() if (m.as_needed and last_taken) else None,
     }
+
+
+def full_medicine_out(db: Session, m: Medicine) -> dict:
+    """medicine_out for one medicine, with its last-taken time."""
+    last = services.last_taken(db, [m.id]) if m.as_needed else {}
+    return medicine_out(m, last.get(m.id))
 
 
 def own_medicine(db: Session, med_id: int, user: User) -> Medicine:
@@ -129,10 +143,11 @@ def add_medicine(body: MedicineIn, user: User = Depends(require_role("caregiver"
                  db: Session = Depends(get_db)):
     data = body.model_dump(exclude={"times"})
     med = Medicine(household_id=user.household_id, **data)
-    med.times = [ScheduleTime(time_of_day=t) for t in body.times]
+    times = [] if body.as_needed else body.times  # "only when needed" has no times: any given are ignored
+    med.times = [ScheduleTime(time_of_day=t) for t in times]
     db.add(med)
     db.commit()
-    return medicine_out(med)
+    return full_medicine_out(db, med)
 
 
 @app.get("/medicines")
@@ -143,7 +158,9 @@ def list_medicines(q: Optional[str] = None, user: User = Depends(get_current_use
     if q:  # search in name or purpose
         like = f"%{q.strip()}%"
         query = query.where(or_(Medicine.name.ilike(like), Medicine.purpose.ilike(like)))
-    return [medicine_out(m) for m in db.scalars(query.order_by(Medicine.name))]
+    meds = db.scalars(query.order_by(Medicine.name)).all()
+    last = services.last_taken(db, [m.id for m in meds if m.as_needed])
+    return [medicine_out(m, last.get(m.id)) for m in meds]
 
 
 @app.patch("/medicines/{med_id}")
@@ -155,12 +172,41 @@ def edit_medicine(med_id: int, body: MedicineUpdate,
     for field, value in changes.items():
         if value is not None:
             setattr(med, field, value)
+    if med.as_needed:
+        # "only when needed" never has times: drop any it had, and ignore any that were sent
+        if med.times:
+            new_times = []
+        else:
+            new_times = None
     if new_times is not None:
         med.times = [ScheduleTime(time_of_day=t) for t in new_times]
     db.commit()
     if new_times is not None:
-        services.reset_pending_today(db, med.id)  # today's doses get rebuilt with new times
-    return medicine_out(med)
+        services.reset_pending_today(db, med.id)  # today's doses get rebuilt with the new times
+    return full_medicine_out(db, med)
+
+
+@app.post("/medicines/{med_id}/took-one")
+def took_one(med_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """'I took one' for an "only when needed" medicine. Elder or caregiver."""
+    med = own_medicine(db, med_id, user)
+    if not med.as_needed:
+        raise HTTPException(400, "This medicine has a schedule. Mark it as taken on the Today screen.")
+    services.log_took_one(db, med)
+    return full_medicine_out(db, med)
+
+
+class RefillRequest(BaseModel):
+    tablets: int = Field(gt=0, le=10000, strict=True)  # a positive whole number (not "3", not 1.5)
+
+
+@app.post("/medicines/{med_id}/refill")
+def refill_medicine(med_id: int, body: RefillRequest, user: User = Depends(require_role("caregiver")),
+                    db: Session = Depends(get_db)):
+    """The caregiver added tablets: add them to the stock."""
+    med = own_medicine(db, med_id, user)
+    services.refill(db, med, body.tablets)
+    return full_medicine_out(db, med)
 
 
 @app.delete("/medicines/{med_id}")
@@ -244,6 +290,12 @@ def approve_plan(plan_id: int, body: ApproveRequest = ApproveRequest(),
 def reject_plan(plan_id: int, user: User = Depends(require_role("caregiver")),
                 db: Session = Depends(get_db)):
     return assistant.reject_plan(db, user, plan_id)
+
+
+@app.get("/alerts")
+def alerts(user: User = Depends(require_role("caregiver")), db: Session = Depends(get_db)):
+    """What the caregiver should look at: missed doses, medicines often missed, low stock."""
+    return services.get_alerts(db, user.household_id)
 
 
 @app.get("/stats/adherence")

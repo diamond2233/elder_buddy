@@ -136,7 +136,8 @@ Saathi.start("assistant", function (main, me) {
     if (!plan.items.length) {
       parts.push(el("div", { class: "card empty" }, [el("p", { text: "I could not find a medicine name. Please type the real names from the strip or prescription." })]));
     } else {
-      parts.push(el("p", { class: "note note-warn", text: plan.times_note }));
+      // The "times are only suggestions" note matters only if some medicine has times
+      if (plan.items.some(function (i) { return !i.as_needed; })) parts.push(el("p", { class: "note note-warn", text: plan.times_note }));
       plan.items.forEach(function (item) { parts.push(itemCard(item)); });
     }
 
@@ -162,7 +163,9 @@ Saathi.start("assistant", function (main, me) {
       !item.recognised ? el("p", { class: "note note-warn", text: "I do not know this medicine name, so I could not check it." }) : null,
       el("p", { text: item.dose_text ? "Dose: " + item.dose_text : "Dose: not given" }),
       item.purpose ? el("p", { text: "For: " + item.purpose }) : null,
-      el("p", {}, [el("strong", { text: "Suggested times: " }), item.times.map(Saathi.formatTime).join(", ")]),
+      item.as_needed
+        ? el("p", {}, [Saathi.badge("When needed", "ok"), " Only when needed. No reminders."])
+        : el("p", {}, [el("strong", { text: "Suggested times: " }), item.times.map(Saathi.formatTime).join(", ")]),
       item.with_food ? el("div", { class: "row" }, [Saathi.badge("With food", "plain")]) : null,
       item.precautions.length ? el("ul", { class: "plain" }, item.precautions.map(function (p) { return el("li", { text: p }); })) : null,
     ]);

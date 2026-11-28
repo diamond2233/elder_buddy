@@ -33,6 +33,7 @@ export function buildReminders({ medicines, doses, now = new Date(), days = REMI
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
     const key = dayKey(day);
     for (const med of medicines) {
+      if (med.as_needed) continue; // "only when needed" medicines get no reminders
       for (const time of med.times) {
         if (key === todayKey && finished.has(med.name.toLowerCase() + "|" + time)) continue; // already done today
         const parts = time.split(":");

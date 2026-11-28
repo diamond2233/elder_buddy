@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from app import services
 from app.auth import hash_pin
-from app.database import Base, SessionLocal, engine
+from app.database import Base, SessionLocal, add_missing_columns, engine
 from app.models import DoseLog, Household, Medicine, ScheduleTime, User
 
 
@@ -85,6 +85,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     Base.metadata.create_all(engine)
+    add_missing_columns(engine)
     with SessionLocal() as session:
         if seed(session):
             print("Demo data added: Dadaji (PIN 1111, elder), Riya (PIN 2222, caregiver)")

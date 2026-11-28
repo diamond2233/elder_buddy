@@ -112,3 +112,22 @@ export async function getQueue() {
 export async function saveQueue(list) {
   await AsyncStorage.setItem(QUEUE_KEY, JSON.stringify(list));
 }
+
+// ---------- Alerts the caregiver's phone has already told about ----------
+// (so the same alert never makes a notification twice)
+const SEEN_ALERTS_KEY = "saathi_seen_alerts";
+
+export async function getSeenAlerts() {
+  try {
+    const list = JSON.parse((await AsyncStorage.getItem(SEEN_ALERTS_KEY)) || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch (error) {
+    return [];
+  }
+}
+export async function saveSeenAlerts(keys) {
+  await AsyncStorage.setItem(SEEN_ALERTS_KEY, JSON.stringify(keys));
+}
+export async function clearSeenAlerts() {
+  await AsyncStorage.removeItem(SEEN_ALERTS_KEY);
+}

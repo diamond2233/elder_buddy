@@ -36,6 +36,8 @@ class Medicine(Base):
     refill_threshold: Mapped[int] = mapped_column(default=5)
     with_food: Mapped[bool] = mapped_column(default=False)
     active: Mapped[bool] = mapped_column(default=True)  # False = deleted
+    # "Only when needed" medicines (like a pain tablet): no times, no daily doses, no reminders
+    as_needed: Mapped[bool] = mapped_column(default=False)
     times: Mapped[list["ScheduleTime"]] = relationship(
         cascade="all, delete-orphan", order_by="ScheduleTime.time_of_day"
     )

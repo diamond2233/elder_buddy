@@ -38,7 +38,11 @@ const STUBS = {
     export const cancelReminders = async (ids) => { globalThis.__spy.cancelled.push(...ids); };
     export const cancelOurs = async () => { globalThis.__spy.cancelOurs++; };
     export const scheduleAll = async (list) => { globalThis.__spy.scheduled.push(...list); };
-    export const getPermission = async () => ({ granted: true, canAskAgain: true });`,
+    export const getPermission = async () => ({ granted: globalThis.__spy.permission !== false, canAskAgain: true });
+    export const notifyNow = async (id, title, body) => {
+      globalThis.__spy.notified.push({ id, title, body });
+      return !globalThis.__spy.failIds.includes(id);
+    };`,
 };
 const hooks = `
 const STUBS = ${JSON.stringify(STUBS)};
@@ -53,7 +57,7 @@ register("data:text/javascript," + encodeURIComponent(hooks), import.meta.url);
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
 const src = (name) => pathToFileURL(path.resolve(here, "../../mobile/src", name)).href;
 globalThis.__store = new Map();
-globalThis.__spy = { cancelled: [], cancelOurs: 0, scheduled: [] };
+globalThis.__spy = { cancelled: [], cancelOurs: 0, scheduled: [], notified: [], permission: true, failIds: [] };
 const sync = await import(src("sync.js"));
 const storage = await import(src("storage.js"));
 const { buildReminders, flushQueue, queueAction, recordOfflineAction, syncQueue, doseReminderIds } = sync;
@@ -115,6 +119,14 @@ assert.deepEqual(buildReminders({ medicines: [], doses: [], now }), []);
 // --- No strength: the title has no extra space
 const plain = buildReminders({ medicines: [{ id: 9, name: "Zinc", strength: "", pills_per_dose: 1, with_food: false, times: ["21:00"] }], doses: [], now });
 assert.equal(plain[0].title, "Time for Zinc");
+
+// --- "Only when needed" medicines never get reminders (even if they somehow still have times)
+const withNeeded = buildReminders({
+  medicines: [...medicines, { id: 7, name: "Ibuprofen", strength: "400 mg", pills_per_dose: 1, with_food: true, as_needed: true, times: ["08:00", "20:00"] }],
+  doses, now,
+});
+assert.ok(!ids(withNeeded).some((id) => id.includes("-7-")), "no reminder for an as-needed medicine");
+assert.equal(withNeeded.length, list.length);
 
 // --- The ids used to cancel one dose are the same ids buildReminders makes
 assert.deepEqual(doseReminderIds(2, "20:00", now), ["dose-2-2026-11-28-20:00", "nudge-2-2026-11-28-20:00"]);
@@ -417,6 +429,116 @@ const waiting = async () => (await storage.getQueue()).map((i) => i.doseId + ":"
   assert.ok(warnings.some((w) => w.includes("server check failed (1 of 2)")));
   assert.ok(warnings.some((w) => w.includes("the page could not load")));
   assert.ok(warnings.some((w) => w.includes("the phone has no connection")));
+}
+
+// =====================================================================
+// 3b. Caregiver alerts: the same alert never makes a notification twice
+// =====================================================================
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const { splitAlerts, pollAlerts, startAlertPolling } = await import(src("alerts.js"));
+  const A = { key: "missed-1", type: "missed", title: "Missed: Metformin 8:00 AM", detail: "2 hours ago" };
+  const B = { key: "refill-2", type: "refill", title: "Refill soon: Aspirin", detail: "About 2 days left (4 tablets)" };
+  const C = { key: "repeat-3", type: "repeat", title: "Often missed: Zinc", detail: "Missed 3 times in the last 7 days." };
+  const answer = (list) => () => ({ status: 200, body: list });
+  const told = () => globalThis.__spy.notified.map((n) => n.id);
+  const reset = () => { globalThis.__store.clear(); Object.assign(globalThis.__spy, { notified: [], permission: true, failIds: [] }); };
+
+  // --- The pure part: which alerts are new?
+  assert.deepEqual(splitAlerts([A, B, C], ["refill-2"]).map((a) => a.key), ["missed-1", "repeat-3"]);
+  assert.deepEqual(splitAlerts([A], ["missed-1"]), []);
+  assert.deepEqual(splitAlerts([], ["x"]), []);
+
+  // --- New keys notify once; the same alert never notifies twice
+  reset();
+  fakeServer(answer([A, B]));
+  let result = await pollAlerts("token");
+  assert.deepEqual(result, { ok: true, count: 2, notified: 2 });
+  assert.deepEqual(told(), ["alert-missed-1", "alert-refill-2"]);
+  assert.deepEqual(globalThis.__spy.notified[0], { id: "alert-missed-1", title: "Missed: Metformin 8:00 AM", body: "2 hours ago" });
+  assert.deepEqual(await storage.getSeenAlerts(), ["missed-1", "refill-2"]);
+  await pollAlerts("token");
+  await pollAlerts("token");
+  assert.equal(told().length, 2, "polling again changes nothing");
+
+  // --- A new key notifies; a key that left the list is forgotten
+  fakeServer(answer([B, C]));
+  await pollAlerts("token");
+  assert.deepEqual(told().slice(2), ["alert-repeat-3"]);
+  assert.deepEqual(await storage.getSeenAlerts(), ["refill-2", "repeat-3"], "missed-1 was forgotten");
+
+  // --- ...so if the same alert comes back later, it notifies again
+  fakeServer(answer([A, B, C]));
+  await pollAlerts("token");
+  assert.deepEqual(told().slice(3), ["alert-missed-1"]);
+  await pollAlerts("token");
+  assert.equal(told().length, 4);
+
+  // --- No connection / logged out: nothing changes and nothing is forgotten
+  fakeServer(noConnection);
+  assert.equal((await pollAlerts("token")).ok, false);
+  fakeServer(() => 401);
+  assert.equal((await pollAlerts("token")).status, 401);
+  assert.deepEqual(await storage.getSeenAlerts(), ["missed-1", "refill-2", "repeat-3"]);
+  assert.equal(told().length, 4);
+
+  // --- No permission yet: nothing is shown AND nothing is remembered, so it is shown once allowed
+  reset();
+  globalThis.__spy.permission = false;
+  fakeServer(answer([A]));
+  assert.equal((await pollAlerts("token")).notified, 0);
+  assert.deepEqual(await storage.getSeenAlerts(), []);
+  globalThis.__spy.permission = true;
+  assert.equal((await pollAlerts("token")).notified, 1);
+  assert.deepEqual(told(), ["alert-missed-1"]);
+
+  // --- One notification that fails is tried again later; the others are not repeated
+  reset();
+  globalThis.__spy.failIds = ["alert-refill-2"];
+  fakeServer(answer([A, B]));
+  assert.equal((await pollAlerts("token")).notified, 1);
+  assert.deepEqual(await storage.getSeenAlerts(), ["missed-1"]);
+  globalThis.__spy.failIds = [];
+  globalThis.__spy.notified = [];
+  assert.equal((await pollAlerts("token")).notified, 1);
+  assert.deepEqual(told(), ["alert-refill-2"]);
+  assert.deepEqual(await storage.getSeenAlerts(), ["missed-1", "refill-2"]);
+
+  // --- The polling loop: right away, then repeatedly; only while the app is in the foreground AND online
+  reset();
+  globalThis.__appState = "active";
+  globalThis.__appListeners = [];
+  let calls = fakeServer(answer([A, B]));
+  let online = true;
+  let unauthorized = 0;
+  const counts = [];
+  const stop = startAlertPolling({ getToken: () => "token", isOnline: () => online, onCount: (n) => counts.push(n), onUnauthorized: () => unauthorized++, everyMs: 30 });
+  await sleep(15);
+  assert.ok(calls.length >= 1 && counts[0] === 2, "checks right away and reports the number for the badge");
+  await sleep(120);
+  assert.ok(calls.length >= 3, "and keeps checking");
+  online = false;
+  await sleep(40);
+  const whileOffline = calls.length;
+  await sleep(120);
+  assert.equal(calls.length, whileOffline, "no checks while offline");
+  online = true;
+  globalThis.__appListeners.forEach((listener) => listener("background"));
+  const inBackground = calls.length;
+  await sleep(120);
+  assert.equal(calls.length, inBackground, "no checks in the background");
+  globalThis.__appListeners.forEach((listener) => listener("active"));
+  await sleep(15);
+  assert.ok(calls.length > inBackground, "a check right away when the app comes back");
+  calls = fakeServer(() => 401);
+  await sleep(100);
+  assert.ok(unauthorized >= 1, "a login that ran out is reported");
+  stop();
+  await sleep(40);
+  const stopped = calls.length;
+  await sleep(100);
+  assert.equal(calls.length, stopped, "logging out stops it");
+  reset();
 }
 
 // =====================================================================

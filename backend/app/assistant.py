@@ -59,11 +59,31 @@ FREQUENCY_WORDS = [("four times", 4), ("thrice", 3), ("three times", 3),
 DOSE = r"(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|iu|units?))"
 
 
+# "Only when needed" phrases: "when needed", "as needed", "if needed", "PRN", "SOS", "when my knee hurts"...
+AS_NEEDED = re.compile(
+    r"\b(?:when(?:ever)? needed|as needed|if needed|as required|when required|only when needed|prn|sos)\b"
+    r"|\bwhen (?:my|the|i)\b[^.,;]*?\b(?:hurts?|aches?|aching|pains?|painful|sore|need)\b"
+    r"|\bwhen i (?:have|get|feel)\b")
+
+
 def _how_often(words_text):
-    """Read 'twice', 'morning' and similar words. Returns (times per day or None, time words)."""
-    per_day = next((n for word, n in FREQUENCY_WORDS if word in words_text), None)
-    words = [w for w in rules.TIME_WORDS if re.search(rf"\b{w}\b", words_text)]
-    return per_day, words
+    """Read 'twice', 'morning', 'when needed' and similar words.
+    Returns (times per day or None, time words, only when needed?)."""
+    as_needed = bool(AS_NEEDED.search(words_text))
+    per_day = None if as_needed else next((n for word, n in FREQUENCY_WORDS if word in words_text), None)
+    words = [] if as_needed else [w for w in rules.TIME_WORDS if re.search(rf"\b{w}\b", words_text)]
+    return per_day, words, as_needed
+
+
+def _as_needed_near(text, name):
+    """Does the text say 'when needed' (or similar) right after this medicine's name?
+    (Used as a safety net next to the AI. It only looks up to the next 'and', comma or full stop.)"""
+    lower = text.lower()
+    at = lower.find(name.lower())
+    if at < 0:
+        return False
+    part = re.split(r"\band\b|[,;.\n]", lower[at + len(name):])[0]
+    return bool(AS_NEEDED.search(part))
 
 
 def keyword_reader(text):
@@ -78,15 +98,16 @@ def keyword_reader(text):
             end = hits[n + 1].start() if n + 1 < len(hits) else len(lower)
             segment = lower[hit.end():end]
             info.append(_how_often(segment))
-        if len(hits) == 1 and info[0] == (None, []):  # only one medicine: use the whole part
+        nothing = (None, [], False)
+        if len(hits) == 1 and info[0] == nothing:  # only one medicine: use the whole part
             info[0] = _how_often(lower)
         # "metformin and amlodipine twice daily": a name followed only by "and" shares the next words
         for n in range(len(hits) - 2, -1, -1):
             gap = re.sub(DOSE, "", lower[hits[n].end():hits[n + 1].start()])
-            if info[n] == (None, []) and re.fullmatch(r"\W*(and|&)?\W*", gap):
+            if info[n] == nothing and re.fullmatch(r"\W*(and|&)?\W*", gap):
                 info[n] = info[n + 1]
 
-        for hit, (per_day, words) in zip(hits, info):
+        for hit, (per_day, words, as_needed) in zip(hits, info):
             name = hit.group(1)
             # A dose right after the name ("metformin 500 mg") or right before it ("500 mg metformin")
             dose = (re.search(rf"\b{name}\b\W{{0,3}}{DOSE}", lower)
@@ -96,7 +117,7 @@ def keyword_reader(text):
                 "generic_guess": None,
                 "dose_text": dose.group(1).strip() if dose else None,
                 "pills_per_dose": None, "times_per_day": per_day, "time_words": words,
-                "purpose": None, "stock": None,
+                "purpose": None, "stock": None, "as_needed": as_needed,
             })
     return found
 
@@ -201,6 +222,8 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
         items.append({"name_as_said": name, "generic_name": generic, "recognised": generic is not None,
                       "dose_text": r.get("dose_text"), "pills_per_dose": r.get("pills_per_dose"),
                       "purpose": r.get("purpose"), "stock": r.get("stock"), "confirm_text": confirm,
+                      # "only when needed": what the reader said, plus a check of the words next to the name
+                      "as_needed": bool(r.get("as_needed")) or _as_needed_near(safe_text, name),
                       "_per_day": r.get("times_per_day"), "_words": r.get("time_words")})
     known = sum(1 for i in items if i["recognised"])
     steps.append({"tool": "match_medicines", "by": "rules",
@@ -220,11 +243,14 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
     all_generics = [c["generic"] for c in check_items if c["generic"]]
     for item in items:
         group = rules.DRUGS.get(item["generic_name"])
-        item["times"] = rules.default_times(item["generic_name"], group, item.pop("_per_day"),
-                                            item.pop("_words"), all_generics)
+        per_day, words = item.pop("_per_day"), item.pop("_words")
+        # "Only when needed" medicines get NO times (and so no reminders)
+        item["times"] = [] if item["as_needed"] else rules.default_times(item["generic_name"], group, per_day, words, all_generics)
         item["precautions"], item["with_food"] = rules.precautions_for(group, item["generic_name"])
+    n_needed = sum(1 for i in items if i["as_needed"])
     steps.append({"tool": "suggest_times_and_precautions", "by": "rules",
-                  "what": "Suggested times and added short precautions."})
+                  "what": "Suggested times and added short precautions."
+                          + (f" {_plural(n_needed, 'medicine')} marked 'only when needed' (no times, no reminders)." if n_needed else "")})
 
     # f) A short summary: AI if it is working, otherwise a fixed sentence
     summary = template_summary(len(items), n_ask)
@@ -286,7 +312,8 @@ def approve_plan(db: Session, user: User, plan_id: int, acknowledged: bool) -> d
             household_id=user.household_id, name=name, strength=item["dose_text"] or "",
             purpose=item["purpose"] or "", pills_per_dose=item["pills_per_dose"] or 1,
             stock=item["stock"] or 0, refill_threshold=5, with_food=item["with_food"],
-            times=[ScheduleTime(time_of_day=t) for t in item["times"]])
+            as_needed=bool(item.get("as_needed")),  # (plans saved before this option have no such key)
+            times=[ScheduleTime(time_of_day=t) for t in ([] if item.get("as_needed") else item["times"])])
         db.add(med)
         taken_names.add(name.lower())
         created.append(med)

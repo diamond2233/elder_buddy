@@ -84,6 +84,8 @@ Saathi.start("medicines", function (main, me) {
     const badges = [];
     if (m.low_stock) badges.push(Saathi.badge("! Low stock", "warn"));
     if (m.with_food) badges.push(Saathi.badge("With food", "plain"));
+    // "Only when needed" medicines show a badge (and when one was last taken) instead of times
+    if (m.as_needed) badges.unshift(Saathi.badge("When needed", "ok"));
     const timesText = m.times.length ? m.times.map(Saathi.formatTime).join(", ") : "No times set";
     const left = m.stock + (m.stock === 1 ? " tablet left" : " tablets left");
 
@@ -91,7 +93,9 @@ Saathi.start("medicines", function (main, me) {
     const card = el("article", { class: "card" }, [
       el("h3", { text: m.name }),
       m.strength || m.purpose ? el("p", { text: [m.strength, m.purpose].filter(Boolean).join(" · ") }) : null,
-      el("p", { class: "muted", text: "Times: " + timesText }),
+      m.as_needed
+        ? (m.last_taken_at ? el("p", { class: "muted", text: Saathi.lastTakenText(m.last_taken_at) }) : null)
+        : el("p", { class: "muted", text: "Times: " + timesText }),
       el("p", { text: left }),
       badges.length ? el("div", { class: "row" }, badges) : null,
       isCaregiver ? actionBox : null,
@@ -140,6 +144,7 @@ Saathi.start("medicines", function (main, me) {
     const stockIn = el("input", { id: "f-stock", type: "number", min: "0", inputmode: "numeric", value: med ? med.stock : 0 });
     const refillIn = el("input", { id: "f-refill", type: "number", min: "0", inputmode: "numeric", value: med ? med.refill_threshold : 5 });
     const foodIn = el("input", { type: "checkbox", checked: med ? med.with_food : false });
+    const neededIn = el("input", { type: "checkbox", checked: med ? med.as_needed : false });
     const timeIn = el("input", { id: "f-time", type: "time", value: "08:00" });
 
     // The list of times: each one can be removed, new ones are added below
@@ -162,6 +167,17 @@ Saathi.start("medicines", function (main, me) {
       if (timeIn.value && times.indexOf(timeIn.value) === -1) { times.push(timeIn.value); times.sort(); drawTimes(); }
     });
 
+    // The times part of the form. It is hidden when "Only when needed" is ticked.
+    const timesBox = el("div", {}, [
+      el("h2", { text: "Times each day" }),
+      timeList,
+      field("f-time", "Pick a time", timeIn),
+      addTime,
+    ]);
+    function showTimesBox() { timesBox.hidden = neededIn.checked; }
+    neededIn.addEventListener("change", showTimesBox);
+    showTimesBox();
+
     const formError = el("div");
     const saveBtn = Saathi.button("Save", "big", save);
     const cancelBtn = Saathi.button("Cancel", "secondary", close);
@@ -176,10 +192,8 @@ Saathi.start("medicines", function (main, me) {
         field("f-stock", "Tablets in stock", stockIn),
         field("f-refill", "Tell me to refill when this many are left", refillIn),
         el("label", { class: "check" }, [foodIn, "Take with food"]),
-        el("h2", { text: "Times each day" }),
-        timeList,
-        field("f-time", "Pick a time", timeIn),
-        addTime,
+        el("label", { class: "check" }, [neededIn, "Only when needed (no reminders)"]),
+        timesBox,
         el("div", { class: "spacer" }),
         formError,
         el("div", { class: "stack" }, [saveBtn, cancelBtn]),
@@ -199,13 +213,14 @@ Saathi.start("medicines", function (main, me) {
       const body = {
         name: nameIn.value.trim(), strength: strengthIn.value.trim(), purpose: purposeIn.value.trim(),
         pills_per_dose: parseInt(pillsIn.value, 10), stock: parseInt(stockIn.value, 10),
-        refill_threshold: parseInt(refillIn.value, 10), with_food: foodIn.checked, times: times,
+        refill_threshold: parseInt(refillIn.value, 10), with_food: foodIn.checked,
+        as_needed: neededIn.checked, times: neededIn.checked ? [] : times,  // "only when needed" has no times
       };
       let problem = "";
       if (!body.name) problem = "Please type the medicine name.";
       else if (!(body.pills_per_dose >= 1)) problem = "Tablets per dose must be 1 or more.";
       else if (!(body.stock >= 0) || !(body.refill_threshold >= 0)) problem = "Please type a number for the tablets.";
-      else if (!times.length) problem = "Please add at least one time.";
+      else if (!neededIn.checked && !times.length) problem = "Please add at least one time.";
       if (problem) { formError.appendChild(Saathi.message(problem, "error")); return; }
 
       saveBtn.disabled = true;

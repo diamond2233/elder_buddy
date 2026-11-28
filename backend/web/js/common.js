@@ -62,6 +62,15 @@
     }
   }, true);
 
+  // "Last taken 10:30 AM" (or "Last taken 27 Nov, 10:30 AM" if it was not today)
+  function lastTakenText(iso) {
+    const when = new Date(iso);
+    const now = new Date();
+    const clock = formatTime(String(when.getHours()).padStart(2, "0") + ":" + String(when.getMinutes()).padStart(2, "0"));
+    const today = when.getFullYear() === now.getFullYear() && when.getMonth() === now.getMonth() && when.getDate() === now.getDate();
+    return "Last taken " + (today ? "" : when.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + ", ") + clock;
+  }
+
   // ---------- Read aloud ----------
   // Inside the app we ask the app to speak (it has the phone's voice). In a browser we use the
   // browser's own voice when it has one. Tapping the button again stops the voice.
@@ -415,7 +424,7 @@
     button: button, formatTime: formatTime, start: start, loadMe: loadMe,
     getToken: getToken, setToken: setToken, logout: logout, setTheme: setTheme,
     isEmbed: embed, go: go, postToApp: postToApp,
-    speak: speak, canSpeak: canSpeak, readAloudButton: readAloudButton,
+    speak: speak, canSpeak: canSpeak, readAloudButton: readAloudButton, lastTakenText: lastTakenText,
     speech: { today: speechForToday, plan: speechForPlan },
   };
 })();

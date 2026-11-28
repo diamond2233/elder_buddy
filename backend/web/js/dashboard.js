@@ -21,9 +21,13 @@ Saathi.start("dashboard", function (main, me) {
   const stock = makeCard("Time to refill");
   const waiting = makeCard("Waiting for you");
 
+  // "Needs attention" is at the very top: one card per alert from GET /alerts
+  const attention = { body: el("div", { class: "stack" }, [el("p", { class: "muted", role: "status", text: "Loading..." })]) };
+
   clear(main);
   main.appendChild(el("div", { class: "stack" }, [
     el("h1", { text: "Dashboard" }),
+    el("section", { class: "stack" }, [el("h2", { text: "Needs attention" }), attention.body]),
     adherence.card, today.card, stock.card, waiting.card,
   ]));
 
@@ -102,5 +106,109 @@ Saathi.start("dashboard", function (main, me) {
     } catch (e) { fail(waiting, e); }
   }
 
-  return Promise.all([loadAdherence(), loadToday(), loadStock(), loadWaiting()]);
+  // (e) Needs attention: missed doses, medicines often missed, medicines running low
+  const LABELS = { missed: ["Missed", "bad"], refill: ["Refill", "warn"], repeat: ["Often missed", "warn"] };
+
+  async function loadAttention() {
+    try {
+      const alerts = await api("/alerts");
+      clear(attention.body);
+      if (!alerts.length) {
+        attention.body.appendChild(el("div", { class: "card empty" }, [el("p", { text: "Nothing needs attention." })]));
+        return;
+      }
+      alerts.forEach(function (alert) { attention.body.appendChild(alertCard(alert)); });
+    } catch (e) { fail(attention, e); }
+  }
+
+  function alertCard(alert) {
+    const label = LABELS[alert.type] || [alert.type, "plain"];
+    const parts = [
+      el("div", { class: "row" }, [Saathi.badge(label[0], label[1])]),
+      el("h3", { text: alert.title }),
+      el("p", { text: alert.detail }),
+    ];
+    if (alert.type === "missed") {
+      const button = Saathi.button("Mark as taken", "big", function () { markTaken(alert, button); },
+        { "aria-label": "Mark " + alert.title + " as taken" });
+      parts.push(button);
+    } else if (alert.type === "refill") {
+      parts.push(Saathi.button("I refilled", "big", function () { openRefill(alert); },
+        { "aria-label": "I refilled " + alert.title }));
+    }  // "Often missed" has no button
+    return el("article", { class: "card card-flag stack" }, parts);
+  }
+
+  async function markTaken(alert, button) {
+    button.disabled = true;  // stop double taps
+    try {
+      await api("/doses/" + alert.doseId + "/taken", { method: "POST" });
+    } catch (e) {
+      if (e.status === 401) return;
+      // 409 means it was already done (for example from another phone): just refresh
+      if (e.status !== 409) { attention.body.insertBefore(Saathi.message(e.message, "error"), attention.body.firstChild); }
+    }
+    refreshAll();
+  }
+
+  // A simple full-screen sheet: "How many tablets did you add?"
+  function openRefill(alert) {
+    const before = document.activeElement;
+    const amount = el("input", { id: "refill-amount", type: "number", min: "1", inputmode: "numeric" });
+    const formError = el("div");
+    const saveBtn = Saathi.button("Save", "big", save);
+    const sheet = el("div", { class: "sheet", role: "dialog", "aria-modal": "true", "aria-label": "I refilled" }, [
+      el("div", { class: "wrap" }, [
+        el("h1", { text: "I refilled" }),
+        el("p", { class: "muted", text: alert.title.replace("Refill soon: ", "") }),
+        el("div", { class: "field" }, [el("label", { for: "refill-amount", text: "How many tablets did you add?" }), amount]),
+        formError,
+        el("div", { class: "stack" }, [saveBtn, Saathi.button("Cancel", "secondary", close)]),
+      ]),
+    ]);
+    function close() {
+      document.removeEventListener("keydown", onKey);
+      sheet.remove();
+      if (before && before.focus) before.focus();
+    }
+    function onKey(event) { if (event.key === "Escape") close(); }
+    document.addEventListener("keydown", onKey);
+
+    async function save() {
+      clear(formError);
+      const tablets = parseInt(amount.value, 10);
+      if (!(tablets >= 1)) { formError.appendChild(Saathi.message("Please type a number of 1 or more.", "error")); return; }
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving...";
+      try {
+        await api("/medicines/" + alert.medicineId + "/refill", { method: "POST", json: { tablets: tablets } });
+        close();
+        refreshAll();
+      } catch (e) {
+        if (e.status === 401) return;
+        formError.appendChild(Saathi.message(e.message, "error"));
+        saveBtn.disabled = false;
+        saveBtn.textContent = "Save";
+      }
+    }
+    document.body.appendChild(sheet);
+    amount.focus();
+  }
+
+  // ---------- Keep the whole dashboard fresh ----------
+  // Every 15 seconds while the page is visible, when it becomes visible again, and after any button.
+  let refreshing = false;
+  async function refreshAll() {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+      await Promise.all([loadAttention(), loadAdherence(), loadToday(), loadStock(), loadWaiting()]);
+    } finally {
+      refreshing = false;
+    }
+  }
+  setInterval(function () { if (!document.hidden) refreshAll(); }, 15000);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) refreshAll(); });
+
+  return refreshAll();
 });

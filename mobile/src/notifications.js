@@ -159,6 +159,24 @@ export async function sendTestReminder() {
   }
 }
 
+// An alert for the caregiver (missed dose, refill) shown RIGHT NOW. Returns true if it was shown.
+// Never throws; a problem is only logged as a warning.
+export async function notifyNow(id, title, body) {
+  try {
+    await ensureChannel();
+    await Notifications.scheduleNotificationAsync({
+      identifier: id,
+      content: { title: title, body: body, data: { screen: "Dashboard", alert: id } },
+      // "immediately", on our channel if it exists (otherwise on the default channel)
+      trigger: channelReady ? { channelId: CHANNEL_ID } : null,
+    });
+    return true;
+  } catch (error) {
+    console.warn("Saathi: could not show the alert " + id + ":", error && error.message);
+    return false;
+  }
+}
+
 // ---------- Opening the app from a reminder ----------
 
 // Is this tap on one of OUR reminders? We check the id AND the "screen" data we put in each reminder,

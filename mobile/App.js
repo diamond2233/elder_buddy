@@ -11,6 +11,7 @@ import { DarkTheme, DefaultTheme, NavigationContainer, createNavigationContainer
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { me as fetchMe } from "./src/api";
+import { startAlertPolling } from "./src/alerts";
 import * as connectivity from "./src/connectivity";
 import { DEFAULT_SERVER_URL, LOCK_AFTER_SECONDS } from "./src/config";
 import * as notifications from "./src/notifications";
@@ -41,7 +42,7 @@ function tabIcon(name) {
 
 // The bottom tabs: icon + short text label, big touch targets, colours from our theme
 function Tabs({ pendingTab }) {
-  const { colors, me } = useApp();
+  const { colors, me, alertCount } = useApp();
   const insets = useSafeAreaInsets();
   const webTabs = WEB_TABS.filter((tab) => !tab.caregiverOnly || me.role === "caregiver");
   // If the app was opened by a reminder, start on that tab
@@ -74,7 +75,13 @@ function Tabs({ pendingTab }) {
           name={tab.name}
           component={WebScreen}
           initialParams={{ path: tab.path, kind: tab.kind }}
-          options={{ title: tab.title, tabBarLabel: tab.label, tabBarIcon: tabIcon(tab.icon) }}
+          options={{
+            title: tab.title,
+            tabBarLabel: tab.label,
+            tabBarIcon: tabIcon(tab.icon),
+            // the number of alerts, as a small badge on the Home tab (caregivers only)
+            tabBarBadge: tab.kind === "dashboard" && alertCount > 0 ? alertCount : undefined,
+          }}
         />
       ))}
       <Tab.Screen name="Profile" component={ProfileScreen} options={{ title: "Profile", tabBarLabel: "Profile", tabBarIcon: tabIcon("person") }} />
@@ -169,6 +176,7 @@ export default function App() {
   const [showIntro, setShowIntro] = useState(false);
   const [toast, setToast] = useState(""); // a short message like "Synced 2 changes"
   const [syncVersion, setSyncVersion] = useState(0); // goes up after offline changes were sent, so web pages reload
+  const [alertCount, setAlertCount] = useState(0); // how many caregiver alerts there are (badge on the Home tab)
   const pendingTab = useRef(null); // a tab to open as soon as the tabs are on screen
 
   // "Auto" follows the phone. The web screens always get the real choice ("light" or "dark").
@@ -222,6 +230,8 @@ export default function App() {
   async function signOut() {
     await storage.clearToken();
     await storage.clearCache(); // do not leave medicine data behind (the waiting actions stay)
+    await storage.clearSeenAlerts();
+    setAlertCount(0);
     try {
       await notifications.cancelOurs(); // and no reminders for the next person
     } catch (error) {
@@ -277,6 +287,21 @@ export default function App() {
       stopListening();
     };
   }, [status]);
+
+  // ---------- Caregiver alerts ----------
+  // Only for caregivers, only while the app is open and online: ask for alerts every 30 seconds,
+  // show a notification for each new one, and show the number on the Home tab.
+  // It stops when the app goes to the background, and when you log out (this effect ends).
+  const isCaregiver = status === "ready" && !!me && me.role === "caregiver";
+  useEffect(() => {
+    if (!isCaregiver) return;
+    return startAlertPolling({
+      getToken: () => latest.current.token,
+      isOnline: connectivity.isOnline,
+      onCount: setAlertCount,
+      onUnauthorized: () => signOut(),
+    });
+  }, [isCaregiver]);
 
   // Ask for notification permission ONCE, with a friendly screen first (not while locked)
   useEffect(() => {
@@ -354,6 +379,7 @@ export default function App() {
     lockEnabled,
     remindersEnabled,
     syncVersion,
+    alertCount,
     refreshReminders,
     signOut,
     unlock: () => setLocked(false),

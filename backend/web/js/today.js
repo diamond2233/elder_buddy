@@ -27,16 +27,23 @@ Saathi.start("today", function (main, me) {
 
   const errorBox = el("div");
   const list = el("div", { class: "stack" });
+  const neededBox = el("div", { class: "stack" });  // the "When needed" section, under the scheduled doses
   clear(main);
-  main.appendChild(el("div", { class: "stack" }, [hello, errorBox, list]));
+  main.appendChild(el("div", { class: "stack" }, [hello, errorBox, list, neededBox]));
 
   // ---------- Loading and drawing ----------
+
+  let neededMeds = [];   // "only when needed" medicines
+  const justSaved = {};  // medicine id -> when "I took one" was saved (shows "Saved" for a few seconds)
 
   async function load() {
     try {
       const doses = await api("/today");
+      // The medicines list gives us the "When needed" ones. If it fails, keep what we had.
+      try { neededMeds = (await api("/medicines")).filter(function (m) { return m.as_needed; }); } catch (e2) { if (e2.status === 401) return; }
       clear(errorBox);
       draw(doses);
+      drawNeeded();
       loadedOnce = true;
     } catch (e) {
       if (e.status === 401) return;
@@ -88,6 +95,42 @@ Saathi.start("today", function (main, me) {
       parts.push(el("div", { class: "stack" }, buttons));
     }
     return el("article", { class: "card" + (done ? " card-done" : "") }, parts);
+  }
+
+  // ---------- "When needed": medicines with no schedule, and an "I took one" button ----------
+
+  function drawNeeded() {
+    clear(neededBox);
+    if (!neededMeds.length) return;
+    neededBox.appendChild(el("h2", { text: "When needed" }));
+    neededMeds.forEach(function (med) {
+      const saved = Date.now() - (justSaved[med.id] || 0) < 5000;
+      const button = Saathi.button("I took one", "big", function () { tookOne(med, button); },
+        { "aria-label": "I took one " + med.name });
+      neededBox.appendChild(el("article", { class: "card stack" }, [
+        el("div", {}, [
+          el("h3", { text: med.name }),
+          med.strength ? el("p", { class: "muted", text: med.strength }) : null,
+          med.last_taken_at ? el("p", { class: "muted", text: Saathi.lastTakenText(med.last_taken_at) }) : null,
+        ]),
+        saved ? Saathi.message("Saved", "ok") : null,
+        button,
+      ]));
+    });
+  }
+
+  async function tookOne(med, button) {
+    button.disabled = true;  // stop double taps
+    try {
+      await api("/medicines/" + med.id + "/took-one", { method: "POST" });
+      justSaved[med.id] = Date.now();
+      setTimeout(drawNeeded, 5000);  // take the "Saved" note away again
+    } catch (e) {
+      if (e.status === 401) return;
+      clear(errorBox);
+      errorBox.appendChild(Saathi.message(e.message, "error"));
+    }
+    await load();
   }
 
   // "taken" or "skip": send it, then reload the list

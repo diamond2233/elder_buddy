@@ -170,5 +170,31 @@ const channelError = () => { throw new Error("java.lang.NullPointerException: At
   assert.equal(typeof n.scheduleAll, "function");
 }
 
+// 10. Alerts for the caregiver: shown right now, on our channel when it exists; never throws
+{
+  const { n, calls } = await load();
+  assert.equal(await n.notifyNow("alert-missed-1", "Missed: Metformin 8:00 AM", "2 hours ago"), true);
+  const request = calls.scheduled[0];
+  assert.equal(request.identifier, "alert-missed-1");
+  assert.deepEqual(request.trigger, { channelId: "doses" }, "shown immediately, on the doses channel");
+  assert.equal(request.content.title, "Missed: Metformin 8:00 AM");
+  assert.equal(request.content.body, "2 hours ago");
+}
+{
+  const { n, calls } = await load({ env: "storeClient", setNotificationChannelAsync: async () => channelError() });
+  assert.equal(await n.notifyNow("alert-refill-2", "Refill soon: Aspirin", "3 tablets left"), true);
+  assert.equal(calls.scheduled[0].trigger, null, "no channel: shown immediately on the default channel");
+}
+{
+  const { n } = await load({ scheduleNotificationAsync: async () => { throw new Error("boom"); } });
+  assert.equal(await n.notifyNow("alert-x", "t", "b"), false);
+}
+{
+  // cleaning up reminders never removes an alert
+  const { n, calls } = await load({ getAllScheduledNotificationsAsync: async () => [{ identifier: "alert-missed-1" }, { identifier: "dose-1-a" }] });
+  await n.cancelOurs();
+  assert.deepEqual(calls.cancelled, ["dose-1-a"]);
+}
+
 fs.rmSync(dir, { recursive: true, force: true });
 console.log("notification safety ok");

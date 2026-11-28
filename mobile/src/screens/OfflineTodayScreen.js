@@ -261,9 +261,14 @@ export function OfflineMedicines({ retry }) {
         <Card key={m.id}>
           <Text style={{ fontSize: 24, fontWeight: "700", color: colors.text }}>{m.name}</Text>
           {m.strength || m.purpose ? <Text style={{ fontSize: 18, color: colors.text }}>{[m.strength, m.purpose].filter(Boolean).join(" · ")}</Text> : null}
-          <Text style={{ fontSize: 18, color: colors.muted }}>{"Times: " + (m.times.length ? m.times.map(formatTime).join(", ") : "none set")}</Text>
+          {m.as_needed ? (
+            m.last_taken_at ? <Text style={{ fontSize: 18, color: colors.muted }}>{"Last taken " + clockTime(m.last_taken_at)}</Text> : null
+          ) : (
+            <Text style={{ fontSize: 18, color: colors.muted }}>{"Times: " + (m.times.length ? m.times.map(formatTime).join(", ") : "none set")}</Text>
+          )}
           <Text style={{ fontSize: 18, color: colors.text }}>{m.stock + (m.stock === 1 ? " tablet left" : " tablets left")}</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+            {m.as_needed ? <Badge label="When needed" tone="ok" /> : null}
             {m.low_stock ? <Badge label="! Low stock" tone="warn" /> : null}
             {m.with_food ? <Badge label="With food" tone="plain" /> : null}
           </View>

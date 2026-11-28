@@ -398,3 +398,46 @@ def test_a_failed_page_load_means_offline_at_once():
     assert "if (status >= 500) markOffline(" in screen                      # onHttpError, server errors
     # the page loads again by itself when the connection comes back
     assert "if (online && failed) tryAgain();" in screen
+
+
+# ---------- P7: as-needed medicines, alerts and refill (web + phone) ----------
+
+def test_web_screens_for_as_needed_and_alerts():
+    medicines = (WEB / "js/medicines.js").read_text(encoding="utf-8")
+    assert "Only when needed (no reminders)" in medicines
+    assert "timesBox.hidden = neededIn.checked" in medicines               # the times are hidden when ticked
+    assert 'badge("When needed"' in medicines and "Saathi.lastTakenText(m.last_taken_at)" in medicines
+    assert "as_needed: neededIn.checked" in medicines and "neededIn.checked ? [] : times" in medicines
+    today = (WEB / "js/today.js").read_text(encoding="utf-8")
+    assert '"When needed"' in today and '"I took one"' in today and "/took-one" in today and '"Saved"' in today
+    dashboard = (WEB / "js/dashboard.js").read_text(encoding="utf-8")
+    for text in ('"Needs attention"', 'api("/alerts")', "Nothing needs attention.", '["Missed", "bad"]',
+                 '["Refill", "warn"]', '["Often missed", "warn"]', '"Mark as taken"', '"I refilled"',
+                 "How many tablets did you add?", "/refill", "setInterval(function () { if (!document.hidden) refreshAll(); }, 15000)",
+                 "visibilitychange"):
+        assert text in dashboard, text
+    # "Often missed" gets no button: only missed and refill alerts add one
+    assert dashboard.count("parts.push(") == 2
+    assistant = (WEB / "js/assistant.js").read_text(encoding="utf-8")
+    assert "Only when needed. No reminders." in assistant and "item.as_needed" in assistant
+
+
+def test_phone_alerts_polling_and_badge():
+    config = (MOBILE / "src/config.js").read_text(encoding="utf-8")
+    assert "ALERT_POLL_MS = 30000" in config
+    alerts = (MOBILE / "src/alerts.js").read_text(encoding="utf-8")
+    assert 'getJson("/alerts", token)' in alerts and "AppState.addEventListener" in alerts and "isOnline()" in alerts
+    assert "notifications.notifyNow(" in alerts and "getSeenAlerts" in alerts and "saveSeenAlerts" in alerts
+    app = (MOBILE / "App.js").read_text(encoding="utf-8")
+    assert 'me.role === "caregiver"' in app and "startAlertPolling({" in app   # caregivers only
+    assert "tabBarBadge:" in app and "alertCount" in app                      # the number on the Home tab
+    assert "clearSeenAlerts()" in app                                         # forgotten on logout
+    notes = (MOBILE / "src/notifications.js").read_text(encoding="utf-8")
+    assert "export async function notifyNow" in notes and "catch (error)" in notes.split("export async function notifyNow")[1].split("export ")[0]
+
+
+def test_phone_skips_as_needed_medicines():
+    sync = (MOBILE / "src/sync.js").read_text(encoding="utf-8")
+    assert "if (med.as_needed) continue;" in sync                           # no reminders
+    offline = (MOBILE / "src/screens/OfflineTodayScreen.js").read_text(encoding="utf-8")
+    assert 'label="When needed"' in offline and "m.as_needed" in offline    # offline Meds shows the badge

@@ -23,3 +23,6 @@ export const FAILS_BEFORE_OFFLINE = 2;
 // Dose reminders: how many days ahead to schedule (today + tomorrow), and the gentle follow-up delay
 export const REMINDER_DAYS = 2;
 export const REMINDER_FOLLOWUP_MINUTES = 15;
+
+// Caregiver alerts: ask the server for new alerts this often while the app is open and online
+export const ALERT_POLL_MS = 30000;

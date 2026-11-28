@@ -396,3 +396,63 @@ def test_family_names_are_hidden_from_the_ai(client, family, ai, monkeypatch):
     monkeypatch.setattr(llm, "extract_medicines", lambda text: sent.append(text) or [])
     make_plan(client, family["elder"], "Carer says Elder takes amlodipine")
     assert sent == ["[removed] says [removed] takes amlodipine"]
+
+
+# ---------- P7: "only when needed" medicines ----------
+
+@pytest.mark.parametrize("phrase", ["when needed", "as needed", "if needed", "SOS", "PRN", "when my knee hurts"])
+def test_fallback_reader_finds_only_when_needed_phrases(client, family, ai, phrase):
+    ai.down = True
+    plan = make_plan(client, family["elder"], f"I take ibuprofen {phrase}")
+    assert plan["source"] == "fallback"
+    assert plan["items"][0]["as_needed"] is True
+    assert plan["items"][0]["times"] == []            # no times, so no reminders
+
+
+def test_a_regular_medicine_next_to_an_as_needed_one_keeps_its_times(client, family, ai):
+    ai.down = True
+    plan = make_plan(client, family["elder"], "I take metformin 500 mg twice daily and ibuprofen when my knee hurts")
+    by_name = {i["name_as_said"]: i for i in plan["items"]}
+    assert by_name["metformin"]["as_needed"] is False and by_name["metformin"]["times"] == ["08:00", "20:00"]
+    assert by_name["ibuprofen"]["as_needed"] is True and by_name["ibuprofen"]["times"] == []
+
+
+def test_ai_flag_and_the_safety_net(client, family, ai):
+    # the AI says "only when needed"
+    plan = make_plan(client, family["elder"], "ibuprofen 400 mg please", [item("ibuprofen", "400 mg", as_needed=True)], ai)
+    assert plan["items"][0]["as_needed"] is True and plan["items"][0]["times"] == []
+    # the AI forgets, but the words next to the name say it
+    plan = make_plan(client, family["elder"], "ibuprofen 400 mg when my knee hurts", [item("ibuprofen", "400 mg")], ai)
+    assert plan["items"][0]["as_needed"] is True
+    # a medicine with a fixed time is NOT turned into "only when needed" by words about another medicine
+    plan = make_plan(client, family["elder"], "metformin twice daily and ibuprofen when needed",
+                     [item("metformin", "500 mg", times_per_day=2), item("ibuprofen", "400 mg")], ai)
+    by_name = {i["name_as_said"]: i for i in plan["items"]}
+    assert by_name["metformin"]["as_needed"] is False and by_name["ibuprofen"]["as_needed"] is True
+
+
+def test_as_needed_medicines_still_get_the_safety_rules(client, family, ai):
+    add_medicine(client, family["carer"], name="Telmisartan", strength="40 mg")
+    plan = make_plan(client, family["elder"], "ibuprofen 400 mg when my knee hurts", [item("ibuprofen", "400 mg")], ai)
+    assert plan["items"][0]["as_needed"] is True
+    assert "R1" in flag_ids(plan)                     # a pain tablet and a BP medicine
+    assert plan["needs_acknowledgement"] is True
+
+
+def test_approving_an_as_needed_plan_creates_no_times(client, family, ai):
+    plan = make_plan(client, family["elder"], "metformin 500 mg twice daily and ibuprofen 400 mg when my knee hurts",
+                     [item("metformin", "500 mg", times_per_day=2), item("ibuprofen", "400 mg", as_needed=True)], ai)
+    r = client.post(f"/assistant/plans/{plan['id']}/approve", json={"acknowledged": True}, headers=family["carer"])
+    assert r.status_code == 200
+    meds = {m["name"]: m for m in client.get("/medicines", headers=family["elder"]).json()}
+    assert meds["Ibuprofen"]["as_needed"] is True and meds["Ibuprofen"]["times"] == []
+    assert meds["Metformin"]["as_needed"] is False and meds["Metformin"]["times"] == ["08:00", "20:00"]
+    today = client.get("/today", headers=family["elder"]).json()
+    assert [d["medicine_name"] for d in today] == ["Metformin", "Metformin"]      # nothing for the as-needed one
+
+
+def test_llm_reads_the_as_needed_flag(gemini, monkeypatch):
+    reply = '{"medicines": [{"name_as_said": "ibuprofen", "as_needed": true}, {"name_as_said": "metformin"}]}'
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: FakeResponse(200, reply))
+    result = real_extract("ibuprofen when needed, metformin")
+    assert [m["as_needed"] for m in result] == [True, False]       # missing = False
