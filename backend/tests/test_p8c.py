@@ -224,3 +224,15 @@ def test_readme_explains_sign_up_and_the_demo_accounts():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for text in ("Create account", "/auth/register", "4-digit PIN", "Dadaji", "Riya", "empty"):
         assert text in readme, text
+
+
+def test_the_web_login_page_has_the_sign_up_form():
+    page = (ROOT / "backend/web/login.html").read_text(encoding="utf-8")
+    for text in ("New family? Create account", "Create your family account", 'id="reg-family"', 'id="reg-name"',
+                 'id="reg-pin"', 'id="reg-pin2"', 'maxlength="4"', "Create account", "Back to log in"):
+        assert text in page, text
+    for label in ("Family name", "Your name", "4-digit PIN", "Confirm PIN"):                  # every field has a label
+        assert f">{label}</label>" in page, label
+    script = (ROOT / "backend/web/js/common.js").read_text(encoding="utf-8")
+    assert '"/auth/register"' in script and "The PIN must be exactly 4 digits." in script and "The two PINs do not match." in script
+    assert "innerHTML" not in script

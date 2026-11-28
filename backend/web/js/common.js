@@ -410,6 +410,47 @@
         submit.textContent = "Log in";
       }
     });
+
+    // Sign up: "New family? Create account" swaps the two forms
+    const registerForm = document.getElementById("register-form");
+    const registerError = document.getElementById("register-error");
+    const registerButton = document.getElementById("register-button");
+    function showForm(signUp) {
+      form.hidden = signUp;
+      registerForm.hidden = !signUp;
+      clear(errorBox);
+      clear(registerError);
+    }
+    document.getElementById("show-register").addEventListener("click", function () { showForm(true); });
+    document.getElementById("show-login").addEventListener("click", function () { showForm(false); });
+
+    registerForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      clear(registerError);
+      const familyName = document.getElementById("reg-family").value.trim();
+      const userName = document.getElementById("reg-name").value.trim();
+      const pin = document.getElementById("reg-pin").value;
+      const pin2 = document.getElementById("reg-pin2").value;
+      // Check the form here first, with plain messages (the server checks again)
+      let problem = "";
+      if (familyName.length < 2) problem = "Please type your family name (at least 2 letters).";
+      else if (userName.length < 2 || userName.length > 30) problem = "Your name must be 2 to 30 letters.";
+      else if (!/^[0-9]{4}$/.test(pin)) problem = "The PIN must be exactly 4 digits.";
+      else if (pin !== pin2) problem = "The two PINs do not match.";
+      if (problem) { registerError.appendChild(message(problem, "error")); return; }
+
+      registerButton.disabled = true;
+      registerButton.textContent = "Creating...";
+      try {
+        const data = await api("/auth/register", { method: "POST", json: { family_name: familyName, name: userName, pin: pin }, noRedirect: true });
+        setToken(data.access_token);  // the family is made and we are logged in
+        location.href = "index.html";
+      } catch (e) {
+        registerError.appendChild(message(e.message, "error"));
+        registerButton.disabled = false;
+        registerButton.textContent = "Create account";
+      }
+    });
   }
 
   document.addEventListener("DOMContentLoaded", function () {

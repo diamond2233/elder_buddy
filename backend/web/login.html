@@ -23,7 +23,38 @@
           <input id="pin" type="password" inputmode="numeric" autocomplete="current-password">
         </div>
         <div id="login-error"></div>
-        <button id="login-button" type="submit" class="btn btn-big">Log in</button>
+        <div class="stack">
+          <button id="login-button" type="submit" class="btn btn-big">Log in</button>
+          <button id="show-register" type="button" class="btn btn-secondary">New family? Create account</button>
+        </div>
+      </form>
+
+      <!-- Sign up: shown when "New family? Create account" is pressed (see initLogin in js/common.js) -->
+      <form id="register-form" class="card" novalidate hidden>
+        <h2>Create your family account</h2>
+        <p class="muted">You will be the caregiver. The family starts empty.</p>
+        <div class="field">
+          <label for="reg-family">Family name</label>
+          <input id="reg-family" type="text" autocapitalize="words" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="reg-name">Your name</label>
+          <input id="reg-name" type="text" autocapitalize="words" autocomplete="off">
+          <p class="hint">This is the name you will log in with.</p>
+        </div>
+        <div class="field">
+          <label for="reg-pin">4-digit PIN</label>
+          <input id="reg-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="reg-pin2">Confirm PIN</label>
+          <input id="reg-pin2" type="password" inputmode="numeric" maxlength="4" autocomplete="new-password">
+        </div>
+        <div id="register-error"></div>
+        <div class="stack">
+          <button id="register-button" type="submit" class="btn btn-big">Create account</button>
+          <button id="show-login" type="button" class="btn btn-secondary">Back to log in</button>
+        </div>
       </form>
     </div>
     <noscript><p>Saathi needs JavaScript. Please turn it on.</p></noscript>
