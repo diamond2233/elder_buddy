@@ -10,6 +10,7 @@
   const TOKEN_KEY = "saathi_token";   // where the login token is kept
   const THEME_KEY = "saathi_theme";
   const ME_KEY = "saathi_me";         // cached copy of /me for this tab
+  const EMBED_KEY = "saathi_embed";   // "1" when the page is shown inside the phone app
 
   // ---------- Browser storage (can fail in private mode, so always wrapped) ----------
 
@@ -24,6 +25,42 @@
       if (value === null || value === undefined) store.removeItem(key); else store.setItem(key, value);
     } catch (e) { /* storage not available: ignore */ }
   }
+
+  // ---------- Embed mode: the page is shown inside the phone app (WebView) ----------
+  // The app opens pages like ".../today.html?embed=1". We remember that for the session,
+  // hide the web top bar and menu (the app has its own), and talk to the app with messages.
+
+  try { if (/[?&]embed=1(&|$)/.test(location.search)) write("session", EMBED_KEY, "1"); } catch (e) { /* ignore */ }
+  const embed = read("session", EMBED_KEY) === "1";
+  if (embed) document.documentElement.setAttribute("data-embed", "1");  // the CSS hides the bars
+
+  // Send a message to the phone app. Returns false when there is no app around (a normal browser).
+  function postToApp(message) {
+    if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+      window.ReactNativeWebView.postMessage(JSON.stringify(message));
+      return true;
+    }
+    return false;
+  }
+
+  // Go to another screen: "today", "medicines", "assistant" or "dashboard".
+  // In the app we ask it to switch tabs; in a browser we just open the page.
+  function go(page, replace) {
+    if (embed) postToApp({ type: "navigate", to: page });
+    else if (replace) location.replace(page + ".html");
+    else location.href = page + ".html";
+  }
+
+  // In the app, links to other screens must not open inside the WebView: ask the app to switch tabs
+  document.addEventListener("click", function (event) {
+    if (!embed || !event.target.closest) return;
+    const link = event.target.closest("a[href]");
+    const match = link && /^(dashboard|today|medicines|assistant)\.html(\?.*)?$/.exec(link.getAttribute("href"));
+    if (match) {
+      event.preventDefault();
+      go(match[1]);
+    }
+  }, true);
 
   // ---------- Building the page safely ----------
   // el("p", {class: "muted", text: "Hello"}, [child, child])
@@ -105,6 +142,7 @@
 
   function goLogin() {
     setToken(null);
+    if (embed) { postToApp({ type: "unauthorized" }); return; }  // the app shows its own login
     if (location.pathname.indexOf("login.html") === -1) location.href = "login.html";
   }
 
@@ -240,8 +278,10 @@
       if (e.status !== 401) { clear(main); main.appendChild(message(e.message, "error")); }
       return;
     }
-    buildTopbar(me);
-    buildNav(me, page);
+    if (!embed) {  // inside the app, the app has its own top bar and tabs
+      buildTopbar(me);
+      buildNav(me, page);
+    }
     try {
       await render(main, me);
     } catch (e) {
@@ -259,7 +299,7 @@
     if (!getToken()) { goLogin(); return; }
     try {
       const me = await loadMe();
-      location.replace(me.role === "caregiver" ? "dashboard.html" : "today.html");
+      go(me.role === "caregiver" ? "dashboard" : "today", true);
     } catch (e) {
       if (e.status === 401) return;
       clear(main);
@@ -311,5 +351,6 @@
     api: api, el: el, clear: clear, badge: badge, statusBadge: statusBadge, message: message,
     button: button, formatTime: formatTime, start: start, loadMe: loadMe,
     getToken: getToken, setToken: setToken, logout: logout, setTheme: setTheme,
+    isEmbed: embed, go: go, postToApp: postToApp,
   };
 })();

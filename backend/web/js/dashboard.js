@@ -7,7 +7,7 @@ Saathi.start("dashboard", function (main, me) {
   const clear = Saathi.clear;
 
   // Elders do not have a dashboard: send them to Today
-  if (me.role !== "caregiver") { location.replace("today.html"); return; }
+  if (me.role !== "caregiver") { Saathi.go("today", true); return; }
 
   // A card with a title and a body we can fill later
   function makeCard(title) {

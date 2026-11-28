@@ -115,6 +115,12 @@ main.wrap { padding-bottom: 120px; }  /* space for the bottom menu */
   font-weight: 800; color: var(--accent); background: var(--accent-soft); border-top-color: var(--accent);
 }
 
+/* ---------- Inside the phone app (embed mode) ----------
+   The app has its own top bar and tabs, so the web ones are hidden and their space removed. */
+:root[data-embed="1"] .topbar,
+:root[data-embed="1"] .bottomnav { display: none; }
+:root[data-embed="1"] main.wrap { padding-bottom: 16px; }
+
 /* ---------- Cards ---------- */
 .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px; }
 .card + .card, .stack > .card { margin: 0; }

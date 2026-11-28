@@ -118,3 +118,73 @@ def test_history_is_added_once_and_looks_real(db):
     result = services.adherence(db, house.id, days=7)
     assert 50 <= result["overall"]["percent"] <= 95  # mostly taken, not perfect
     assert sum(1 for d in result["days"] if d["percent"] is not None) >= 6  # real bars
+
+
+# ---------- Phone app (embed mode and the files in mobile/) ----------
+
+MOBILE = WEB.parent.parent / "mobile"
+
+
+def test_embed_mode_hides_the_web_bars_and_talks_to_the_app():
+    common = (WEB / "js/common.js").read_text(encoding="utf-8")
+    css = (WEB / "css/app.css").read_text(encoding="utf-8")
+    assert "embed=1" in common and '"saathi_embed"' in common          # remembered for the session
+    assert "ReactNativeWebView.postMessage" in common
+    assert '{ type: "unauthorized" }' in common and '{ type: "navigate", to: page }' in common
+    assert "if (!embed)" in common                                       # top bar and menu are skipped
+    # The bars are hidden ONLY in embed mode, so a laptop browser still shows them
+    assert re.search(r':root\[data-embed="1"\] \.topbar,\s*:root\[data-embed="1"\] \.bottomnav \{ display: none; \}', css)
+    assert not re.search(r"^\.(topbar|bottomnav)[^{]*\{[^}]*display: none", css, re.M)
+    # No page jumps that would stay inside the WebView
+    dashboard = (WEB / "js/dashboard.js").read_text(encoding="utf-8")
+    assert "location.replace" not in dashboard and 'Saathi.go("today"' in dashboard
+
+
+def test_phone_app_files_exist_and_settings_are_right():
+    import json
+    for name in ["App.js", "src/config.js", "src/storage.js", "src/api.js", "src/theme.js",
+                 "src/screens/LoginScreen.js", "src/screens/WebScreen.js", "src/screens/ProfileScreen.js"]:
+        assert (MOBILE / name).is_file(), name
+    expo = json.loads((MOBILE / "app.json").read_text(encoding="utf-8"))["expo"]
+    assert expo["name"] == "Saathi" and expo["slug"] == "saathi"
+    assert expo["userInterfaceStyle"] == "automatic"
+    assert expo["android"]["package"] == "com.saathi.app"
+
+
+def test_phone_app_and_web_pages_agree_on_messages_and_keys():
+    web_js = (WEB / "js/common.js").read_text(encoding="utf-8")
+    screen = (MOBILE / "src/screens/WebScreen.js").read_text(encoding="utf-8")
+    for word in ('unauthorized', 'navigate', 'saathi_token', 'saathi_theme'):
+        assert word in web_js and word in screen, word
+    for tab in ("dashboard", "today", "medicines", "assistant"):
+        assert f"{tab}.html" in web_js or tab in web_js
+    assert "embed=1" in screen and "pullToRefreshEnabled" in screen
+    assert "onShouldStartLoadWithRequest" in screen  # only the server's own pages are allowed
+
+
+def _hex_values(block, key_pattern):
+    return {m.group(1): m.group(2).lower() for m in re.finditer(key_pattern, block)}
+
+
+def test_phone_colours_match_the_web_css_exactly():
+    css = (WEB / "css/app.css").read_text(encoding="utf-8")
+    theme = (MOBILE / "src/theme.js").read_text(encoding="utf-8")
+    light_css = _hex_values(re.search(r"^:root \{(.*?)\}", css, re.S | re.M).group(1), r"--([\w-]+):\s*(#[0-9a-fA-F]{6})")
+    dark_css = _hex_values(re.search(r':root\[data-theme="dark"\] \{(.*?)\}', css, re.S).group(1), r"--([\w-]+):\s*(#[0-9a-fA-F]{6})")
+    # css variable name -> name used in theme.js
+    names = {"bg": "bg", "card": "card", "border": "border", "text": "text", "muted": "muted",
+             "accent": "accent", "accent-text": "accentText", "accent-soft": "accentSoft",
+             "danger": "danger", "danger-soft": "dangerSoft", "warn": "warn", "warn-soft": "warnSoft"}
+    for const, wanted in (("LIGHT", light_css), ("DARK", dark_css)):
+        block = re.search(const + r"\s*=\s*\{(.*?)\}", theme, re.S).group(1)
+        got = _hex_values(block, r"(\w+):\s*\"(#[0-9a-fA-F]{6})\"")
+        for css_name, js_name in names.items():
+            assert got[js_name] == wanted[css_name], f"{const}.{js_name}: phone {got[js_name]} vs web {wanted[css_name]}"
+
+
+def test_phone_build_folders_and_secrets_are_not_committed():
+    import subprocess
+    root = WEB.parent.parent
+    for path in ("mobile/node_modules/x", "mobile/.expo/x", "mobile/dist/x", ".env"):
+        result = subprocess.run(["git", "check-ignore", "-q", path], cwd=root)
+        assert result.returncode == 0, f"{path} is not git-ignored"
