@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import services  # noqa: E402
-from app.auth import hash_pin, verify_pin  # noqa: E402
+from app.auth import hash_pin, login_limiter, verify_pin  # noqa: E402
 from app.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import DoseLog, Household, Medicine, ScheduleTime, User  # noqa: E402
@@ -23,6 +23,7 @@ from seed import seed  # noqa: E402
 @pytest.fixture()
 def db(tmp_path):
     """A fresh empty database for every test."""
+    login_limiter.clear()  # wrong-PIN tests must not affect each other
     engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}", connect_args={"check_same_thread": False})
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)

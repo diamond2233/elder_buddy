@@ -5,7 +5,7 @@ The AI only **reads** and **writes**. A fixed rules table decides what is flagge
 
 ## The pipeline (`backend/app/assistant.py`)
 1. **Look at the current list** (app). Existing medicines are included so clashes with them are caught too.
-2. **Understand the words** (AI). Gemini turns the typed text into a structured list: name, dose, times per day, time words, purpose, stock. Anything not said is `null`. If the AI is down, a **keyword reader** (plain code) finds known medicine names and a few words like "twice" or "morning". The plan says which one was used (`source: "ai"` or `"fallback"`).
+2. **Understand the words** (AI). Gemini turns the typed text into a structured list: name, dose, times per day, time words, purpose, stock, and whether it is "only when needed". Anything not said is `null` (or false). If the AI is down, a **keyword reader** (plain code) finds known medicine names and a few words like "twice" or "morning". The plan says which one was used (`source: "ai"` or `"fallback"`).
 3. **Match names** (rules). Each name is looked up in our medicine table. If the AI guessed a generic name for a brand, the plan asks the user to confirm it.
 4. **Safety rules** (plain Python, `safety_rules.py`). 12 rules R1-R12. Anything risky is flagged "Ask your doctor or pharmacist" with a short reason and a question to take to the doctor.
 5. **Suggested times and precautions** (rules). Times are only suggestions; the plan says so.
@@ -20,7 +20,9 @@ An AI can be wrong, can change its answer between runs, and can be tricked by te
 Extra guards: the AI must return JSON that passes a Pydantic check (otherwise we use the fallback); medicines the AI "finds" that are not in the user's text are dropped; the summary is rejected if it is longer than 4 sentences or contains advice words; rule texts never say stop, skip, change or give a dose.
 
 ## What data the AI sees
-- Only the **text the user typed** (max 500 characters), nothing else: no medicine list from the database, no user ids.
+- To **read** the words: only the **text the user typed** (max 500 characters), nothing else: no medicine list from the database, no user ids.
+- To **write the summary**: only counts and the titles of the flags (for example "2 medicines understood, 3 items to ask your doctor about"). No names and no plan details.
+- The model name comes from `GEMINI_MODEL` in `.env`; the AI is called over plain REST with a free key.
 - Before sending, we remove **email addresses, phone numbers and the names of the household's members**. The prompt also tells the AI to ignore any other personal names and to treat the text as data, not instructions.
 - The API key stays in `.env`, goes in a request header (never in the web address), and is never printed or logged.
 - Limits: 15 second timeout, one retry, then the fallback.

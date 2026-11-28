@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
@@ -14,27 +14,31 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from . import assistant, services
-from .auth import authenticate, create_token, get_current_user, require_role
-from .database import Base, add_missing_columns, engine, get_db
+from .auth import authenticate, create_token, get_current_user, login_limiter, require_role
+from .database import Base, add_missing_columns, create_indexes, engine, get_db
 from .models import AIPlan, Medicine, ScheduleTime, User
+from .settings import ALLOWED_ORIGINS, IS_PRODUCTION, cors_origins
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Create the tables when the server starts (does nothing if they exist),
-    # then add any column an older database is missing
+    # When the server starts: create the tables (does nothing if they exist),
+    # add any column an older database is missing, and make sure the indexes exist.
+    # All three are safe to run on every start.
     Base.metadata.create_all(engine)
     add_missing_columns(engine)
+    create_indexes(engine)
     yield
 
 
 app = FastAPI(title="Saathi API", lifespan=lifespan)
 
-# DEVELOPMENT ONLY: allow every origin so the phone/WebView can reach the API.
-# Before going live, replace "*" with the real list of allowed origins.
+# Who may call the API from a browser (see settings.py):
+#   development: everyone ("*"), so the phone, the laptop and /docs all work. DEVELOPMENT ONLY.
+#   production (ENV=production): only the origins in ALLOWED_ORIGINS; empty = same-origin only.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins(IS_PRODUCTION, ALLOWED_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -49,11 +53,16 @@ def health():
 # ---------- Login ----------
 
 @app.post("/auth/token")
-def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    """username = the user's name, password = the PIN."""
+def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    """username = the user's name, password = the PIN.
+    5 wrong tries in a minute (same address, same user name) are blocked with a 429."""
+    address = request.client.host if request.client else "unknown"
+    login_limiter.check(address, form.username)
     user = authenticate(db, form.username, form.password)
     if user is None:
+        login_limiter.record_failure(address, form.username)
         raise HTTPException(401, "Wrong name or PIN", headers={"WWW-Authenticate": "Bearer"})
+    login_limiter.reset(address, form.username)
     return {"access_token": create_token(user), "token_type": "bearer"}
 
 

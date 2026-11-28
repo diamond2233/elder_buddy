@@ -1,6 +1,8 @@
 import hashlib
 import hmac
 import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -9,14 +11,9 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .database import get_db  # importing this also loads the .env file
+from .database import get_db
 from .models import User
-
-# Secret used to sign login tokens. Real one comes from .env
-SECRET_KEY = os.getenv("SECRET_KEY")
-if not SECRET_KEY:
-    print("WARNING: SECRET_KEY is not set in .env. Using an unsafe development key.")
-    SECRET_KEY = "dev-only-secret-key-please-set-your-own-in-env"
+from .settings import SECRET_KEY  # the key that signs login tokens (from .env; production refuses a weak one)
 
 ALGORITHM = "HS256"
 TOKEN_HOURS = 12
@@ -38,6 +35,60 @@ def verify_pin(pin: str, stored: str) -> bool:
     salt_hex, digest_hex = stored.split("$")
     digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt_hex), 200_000)
     return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+# ---------- Login rate limit ----------
+
+class LoginLimiter:
+    """Slows down PIN guessing. After 5 failed logins within 60 seconds, that user name is blocked
+    from that address until the minute is over. A successful login clears the count.
+    It lives in memory: it resets when the server restarts, and each server copy counts on its own."""
+
+    MAX_FAILURES = 5
+    WINDOW_SECONDS = 60
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock  # (a test can replace this to move time forward)
+        self._failures = {}  # (address, lowercased name) -> times of recent failures
+        self._lock = threading.Lock()
+
+    def _recent(self, key):
+        """The failures of this key in the last minute (and forget older ones)."""
+        cutoff = self.clock() - self.WINDOW_SECONDS
+        recent = [t for t in self._failures.get(key, []) if t > cutoff]
+        if recent:
+            self._failures[key] = recent
+        else:
+            self._failures.pop(key, None)
+        return recent
+
+    @staticmethod
+    def _key(address, name):
+        return (address, name.strip().lower())
+
+    def check(self, address, name):
+        """Call BEFORE checking the PIN. Raises 429 if this user name was tried wrongly too often."""
+        with self._lock:
+            if len(self._recent(self._key(address, name))) >= self.MAX_FAILURES:
+                raise HTTPException(429, "Too many tries. Please wait a minute.", headers={"Retry-After": str(self.WINDOW_SECONDS)})
+
+    def record_failure(self, address, name):
+        with self._lock:
+            key = self._key(address, name)
+            self._recent(key)
+            self._failures.setdefault(key, []).append(self.clock())
+
+    def reset(self, address, name):
+        """A good login: start counting from zero again."""
+        with self._lock:
+            self._failures.pop(self._key(address, name), None)
+
+    def clear(self):
+        with self._lock:
+            self._failures.clear()
+
+
+login_limiter = LoginLimiter()
 
 
 # ---------- Login and tokens ----------
