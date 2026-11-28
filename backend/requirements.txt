@@ -3,3 +3,7 @@ uvicorn[standard]
 sqlalchemy
 python-dotenv
 httpx
+PyJWT
+python-multipart
+tzdata
+pytest

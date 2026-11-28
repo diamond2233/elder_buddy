@@ -1,7 +1,28 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Optional
 
-app = FastAPI(title="Saathi API")
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from . import services
+from .auth import authenticate, create_token, get_current_user, require_role
+from .database import Base, engine, get_db
+from .models import Medicine, ScheduleTime, User
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Create the tables when the server starts (does nothing if they exist)
+    Base.metadata.create_all(engine)
+    yield
+
+
+app = FastAPI(title="Saathi API", lifespan=lifespan)
 
 # DEVELOPMENT ONLY: allow every origin so the phone/WebView can reach the API.
 # Before going live, replace "*" with the real list of allowed origins.
@@ -17,3 +38,171 @@ app.add_middleware(
 def health():
     # Simple check that the server is running
     return {"status": "ok", "app": "Saathi"}
+
+
+# ---------- Login ----------
+
+@app.post("/auth/token")
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    """username = the user's name, password = the PIN."""
+    user = authenticate(db, form.username, form.password)
+    if user is None:
+        raise HTTPException(401, "Wrong name or PIN", headers={"WWW-Authenticate": "Bearer"})
+    return {"access_token": create_token(user), "token_type": "bearer"}
+
+
+@app.get("/me")
+def me(user: User = Depends(get_current_user)):
+    return {"id": user.id, "name": user.name, "role": user.role, "household": user.household.name}
+
+
+# ---------- Medicines ----------
+
+def clean_times(times):
+    """Check every time looks like HH:MM; remove duplicates; sort."""
+    result = set()
+    for t in times:
+        try:
+            result.add(datetime.strptime(t.strip(), "%H:%M").strftime("%H:%M"))
+        except ValueError:
+            raise ValueError(f"Time '{t}' must look like HH:MM, for example 08:00")
+    return sorted(result)
+
+
+class MedicineIn(BaseModel):
+    name: str = Field(min_length=1)
+    strength: str = ""
+    purpose: str = ""
+    pills_per_dose: int = Field(default=1, ge=1)
+    stock: int = Field(default=0, ge=0)
+    refill_threshold: int = Field(default=5, ge=0)
+    with_food: bool = False
+    times: list[str] = []
+
+    @field_validator("times")
+    @classmethod
+    def check_times(cls, v):
+        return clean_times(v)
+
+
+class MedicineUpdate(BaseModel):
+    """Every field is optional: only the ones you send are changed."""
+    name: Optional[str] = Field(default=None, min_length=1)
+    strength: Optional[str] = None
+    purpose: Optional[str] = None
+    pills_per_dose: Optional[int] = Field(default=None, ge=1)
+    stock: Optional[int] = Field(default=None, ge=0)
+    refill_threshold: Optional[int] = Field(default=None, ge=0)
+    with_food: Optional[bool] = None
+    times: Optional[list[str]] = None
+
+    @field_validator("times")
+    @classmethod
+    def check_times(cls, v):
+        return clean_times(v) if v is not None else None
+
+
+def medicine_out(m: Medicine) -> dict:
+    return {
+        "id": m.id, "name": m.name, "strength": m.strength, "purpose": m.purpose,
+        "pills_per_dose": m.pills_per_dose, "stock": m.stock,
+        "refill_threshold": m.refill_threshold, "with_food": m.with_food,
+        "times": [t.time_of_day for t in m.times],
+        "low_stock": m.stock <= m.refill_threshold,
+    }
+
+
+def own_medicine(db: Session, med_id: int, user: User) -> Medicine:
+    """Find a medicine, but only in the user's own household (and not deleted)."""
+    med = db.get(Medicine, med_id)
+    if med is None or med.household_id != user.household_id or not med.active:
+        raise HTTPException(404, "Medicine not found")
+    return med
+
+
+@app.post("/medicines", status_code=201)
+def add_medicine(body: MedicineIn, user: User = Depends(require_role("caregiver")),
+                 db: Session = Depends(get_db)):
+    data = body.model_dump(exclude={"times"})
+    med = Medicine(household_id=user.household_id, **data)
+    med.times = [ScheduleTime(time_of_day=t) for t in body.times]
+    db.add(med)
+    db.commit()
+    return medicine_out(med)
+
+
+@app.get("/medicines")
+def list_medicines(q: Optional[str] = None, user: User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    query = select(Medicine).where(Medicine.household_id == user.household_id,
+                                   Medicine.active == True)  # noqa: E712
+    if q:  # search in name or purpose
+        like = f"%{q.strip()}%"
+        query = query.where(or_(Medicine.name.ilike(like), Medicine.purpose.ilike(like)))
+    return [medicine_out(m) for m in db.scalars(query.order_by(Medicine.name))]
+
+
+@app.patch("/medicines/{med_id}")
+def edit_medicine(med_id: int, body: MedicineUpdate,
+                  user: User = Depends(require_role("caregiver")), db: Session = Depends(get_db)):
+    med = own_medicine(db, med_id, user)
+    changes = body.model_dump(exclude_unset=True)
+    new_times = changes.pop("times", None)
+    for field, value in changes.items():
+        if value is not None:
+            setattr(med, field, value)
+    if new_times is not None:
+        med.times = [ScheduleTime(time_of_day=t) for t in new_times]
+    db.commit()
+    if new_times is not None:
+        services.reset_pending_today(db, med.id)  # today's doses get rebuilt with new times
+    return medicine_out(med)
+
+
+@app.delete("/medicines/{med_id}")
+def delete_medicine(med_id: int, user: User = Depends(require_role("caregiver")),
+                    db: Session = Depends(get_db)):
+    med = own_medicine(db, med_id, user)
+    med.active = False  # soft delete: history is kept
+    db.commit()
+    return {"deleted": True}
+
+
+# ---------- Doses ----------
+
+@app.get("/today")
+def today(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    services.ensure_today_doses(db, user.household_id)
+    services.mark_missed(db, user.household_id)
+    return services.today_doses(db, user.household_id)
+
+
+def open_dose(db: Session, dose_id: int, user: User):
+    """Find the dose; it must still be pending or missed."""
+    dose = services.get_dose(db, dose_id, user.household_id)
+    if dose is None:
+        raise HTTPException(404, "Dose not found")
+    if dose.status not in ("pending", "missed"):
+        raise HTTPException(409, f"This dose is already marked {dose.status}")
+    return dose
+
+
+@app.post("/doses/{dose_id}/taken")
+def dose_taken(dose_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    dose = open_dose(db, dose_id, user)
+    services.mark_taken(db, dose)
+    return services.dose_out(dose)
+
+
+@app.post("/doses/{dose_id}/skip")
+def dose_skip(dose_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    dose = open_dose(db, dose_id, user)
+    services.mark_skipped(db, dose)
+    return services.dose_out(dose)
+
+
+@app.get("/stats/adherence")
+def adherence(days: int = Query(7, ge=1, le=90), user: User = Depends(require_role("caregiver")),
+              db: Session = Depends(get_db)):
+    services.mark_missed(db, user.household_id)  # make sure late doses are counted
+    return services.adherence(db, user.household_id, days)
