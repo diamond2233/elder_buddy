@@ -21,6 +21,43 @@ DISCLAIMER = ("Saathi does not give medical advice. "
 TIMES_NOTE = "These times are only suggestions. Please check them before you approve."
 ACK_MESSAGE = "Please confirm you will ask your doctor or pharmacist about the flagged items."
 
+# ---------- "What medicine should I take?" (a request for medical advice) ----------
+# Saathi never suggests medicines. If the words are about symptoms, or ask what to take, and no
+# real medicine name was typed, we answer with a kind fixed message. No plan is made or saved.
+
+SYMPTOMS = [  # (words to look for, how we say it back)
+    (r"fever|temperature", "fever"), (r"vomit\w*|throwing up|nausea|nauseous|feel sick", "vomiting"),
+    (r"cough\w*", "cough"), (r"cold|flu", "cold"), (r"headache|migraine", "headache"),
+    (r"diarrh\w*|loose motions?", "loose motions"), (r"dizz\w*", "dizziness"),
+    (r"rash|itching|itchy", "a rash"), (r"sore throat", "a sore throat"),
+    (r"(?:stomach|belly|body|back|chest|joint|knee|leg|tooth)\s?(?:pain|ache)|cramps?", "pain"),
+    (r"pain|ache|aching|unwell|not feeling well|weakness|infection", "this"),
+]
+SYMPTOM_WORDS = re.compile(r"\b(?:" + "|".join(w for w, _ in SYMPTOMS) + r")\b", re.IGNORECASE)
+ASKS_WHAT_TO_TAKE = re.compile(
+    r"\b(?:what|which)\b[^.?]*\b(?:medicines?|medications?|tablets?|drugs?|pills?|syrup)\b[^.?]*\b(?:take|use|have|get|good|best|help)\b"
+    r"|\b(?:what|which)\b[^.?]*\bshould i (?:take|use|have)\b"
+    r"|\b(?:suggest|recommend|advise|prescribe)\b[^.?]*\b(?:medicines?|medications?|tablets?|drugs?|pills?)\b",
+    re.IGNORECASE)
+
+
+def _symptoms_in(text):
+    """The symptoms named in the text, in everyday words (no repeats)."""
+    found = []
+    for words, label in SYMPTOMS:
+        if re.search(r"\b(?:" + words + r")\b", text, re.IGNORECASE) and label not in found:
+            found.append(label)
+    return [f for f in found if f != "this"] or found
+
+
+def advice_message(text):
+    """The fixed, kind answer. It never names a medicine."""
+    symptoms = _symptoms_in(text)
+    about = " and ".join(symptoms) if symptoms and symptoms != ["this"] else "this"
+    return (f"Saathi cannot suggest medicines. For {about} please talk to a doctor or pharmacist. "
+            "If it is severe, lasts long, or you feel very unwell, get medical help right away. "
+            "If you already have a prescription, type the medicine names from the strip.")
+
 # ---------- Rate limit and cache (kept in memory; they reset when the server restarts) ----------
 
 RATE_LIMIT = 10        # plan requests ...
@@ -162,6 +199,11 @@ def get_plan(db: Session, plan_id: int, household_id: int) -> AIPlan:
     return row
 
 
+def _only_real_steps(steps):
+    """Every step must say something: drop any step without text, so the page never shows a blank line."""
+    return [st for st in steps if isinstance(st, dict) and isinstance(st.get("what"), str) and st["what"].strip()]
+
+
 # ---------- Build a plan ----------
 
 def build_plan(db: Session, user: User, goal_text: str) -> dict:
@@ -214,6 +256,13 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
         steps.append({"tool": "understand_goal", "by": "app",
                       "what": ("The AI was not available, so a simple keyword reader looked for known medicine names in what you typed. "
                                f"It found {_plural(len(raw), 'medicine')}" + (f": {found}." if raw else "."))})
+
+    # b2) A symptom is not a medicine. If there is no real medicine name and the words ask for advice
+    #     (or only name symptoms), do not make a plan: answer with the fixed message. Nothing is saved.
+    raw = [r for r in raw if not SYMPTOM_WORDS.fullmatch(r["name_as_said"].strip())]
+    if not any(rules.lookup_generic(r["name_as_said"]) or rules.lookup_generic(r.get("generic_guess")) for r in raw):
+        if ASKS_WHAT_TO_TAKE.search(goal) or (SYMPTOM_WORDS.search(goal) and not raw):
+            return {"kind": "advice", "message": advice_message(goal), "disclaimer": DISCLAIMER}
 
     # c) Match each name to the known-medicine list
     items = []
@@ -288,12 +337,17 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
     # g) Save the draft. It stays 'pending' until a caregiver decides.
     steps.append({"tool": "wait_for_approval", "by": "app",
                   "what": "Waiting for caregiver approval. Nothing is saved or scheduled until a caregiver taps Approve."})
+    # Medicines on the list that this plan names again (shown as "Already on your list")
+    new_entries = [{"name": i["name_as_said"], "generic": i["generic_name"]} for i in items]
+    already_listed = [m.name for m in existing
+                      if any(rules.same_medicine(_existing_entry(m), n) for n in new_entries)]
     plan = {
         "summary": summary, "source": source, "items": items, "flags": flags,
-        "existing_medicines": existing_names,  # already on the list, and checked together with this plan
+        "existing_medicines": existing_names,  # all on the list: they were checked together with this plan
+        "already_listed": already_listed,      # only those this plan names again
         "doctor_questions": list(dict.fromkeys(f["question_for_doctor"] for f in flags)),
         "needs_acknowledgement": n_ask > 0, "times_note": TIMES_NOTE,
-        "steps": steps, "disclaimer": DISCLAIMER,
+        "steps": _only_real_steps(steps), "disclaimer": DISCLAIMER,
     }
     row = AIPlan(household_id=user.household_id, created_by=user.id, goal_text=goal,
                  status="pending", plan_json=json.dumps(plan), created_at=services.now_ist())

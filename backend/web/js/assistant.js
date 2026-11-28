@@ -87,9 +87,24 @@ Saathi.start("assistant", function (main, me) {
     makeBtn.textContent = "Make a plan";
   }
 
+  // The answer to "what medicine should I take?": a kind message. No plan, no Approve button, nothing saved.
+  function adviceView(answer) {
+    return el("section", { class: "card stack" }, [
+      el("h2", { text: "Please ask a doctor or pharmacist" }),
+      el("p", { text: answer.message }),
+      Saathi.readAloudButton(function () { return answer.message; }),
+      el("p", { class: "muted small", text: answer.disclaimer }),
+    ]);
+  }
+
   function showPlan(plan) {
     clear(statusBox);
     clear(planBox);
+    if (plan.kind === "advice") {
+      planBox.appendChild(adviceView(plan));
+      planBox.scrollIntoView();
+      return;
+    }
     planBox.appendChild(planView(plan));
     planBox.scrollIntoView();
   }
@@ -99,12 +114,14 @@ Saathi.start("assistant", function (main, me) {
   function unique(list) { return list.filter(function (x, i) { return list.indexOf(x) === i; }); }
 
   // One line of "How I decided". A step is {by, what}. If a step arrives as plain text, or with a
-  // different field, we still show a sentence (and never an empty line).
+  // different field, we still show it. A step with no text gives null, so its number is never drawn.
   function stepLine(step) {
     const isText = typeof step === "string";
-    const sentence = (isText ? step : (step.what || step.text || step.title || step.tool)) || "Step done.";
+    const raw = isText ? step : (step && (step.what || step.text || step.title));
+    const sentence = typeof raw === "string" ? raw.trim() : "";
+    if (!sentence) return null;
     const who = !isText && step.by ? WHO[step.by] || step.by : null;
-    return el("li", {}, [who ? Saathi.badge(who, "plain") : null, who ? " " : null, String(sentence)]);
+    return el("li", {}, [who ? Saathi.badge(who, "plain") : null, who ? " " : null, sentence]);
   }
 
   function planView(plan) {
@@ -156,19 +173,22 @@ Saathi.start("assistant", function (main, me) {
       plan.items.forEach(function (item) { parts.push(itemCard(item)); });
     }
 
-    // Medicines that were already on the list: the rules checked the plan together with them
-    if (plan.existing_medicines && plan.existing_medicines.length) {
+    // Only when this plan names a medicine that is already on the list
+    if (plan.already_listed && plan.already_listed.length) {
       parts.push(el("p", { class: "note" }, [
         el("strong", { text: "Already on your list: " }),
-        plan.existing_medicines.join(", ") + ". These were checked together with this plan.",
+        plan.already_listed.join(", ") + ". These were checked together with this plan.",
       ]));
     }
 
-    // How I decided (collapsed). Every step shows who did it and what was done; never an empty line.
-    parts.push(el("details", {}, [
-      el("summary", { text: "How I decided" }),
-      el("ol", {}, plan.steps.map(stepLine)),
-    ]));
+    // How I decided (collapsed). Steps without text are left out, so there is never an empty line.
+    const stepLines = (plan.steps || []).map(stepLine).filter(Boolean);
+    if (stepLines.length) {
+      parts.push(el("details", {}, [
+        el("summary", { text: "How I decided" }),
+        el("ol", {}, stepLines),
+      ]));
+    }
 
     parts.push(el("p", { class: "muted small", text: plan.disclaimer }));
     parts.push(decisionArea(plan));

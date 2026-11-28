@@ -1,5 +1,5 @@
 // Runs the REAL stepLine function from backend/web/js/assistant.js (the "How I decided" lines) with
-// stand-ins for the page, and feeds it normal and odd steps. A line must never be empty.
+// stand-ins for the page, and feeds it normal and odd steps. A step without text must give no line.
 // Run by tests/test_assistant.py (or by hand: node tests/web_steps_check.mjs).
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -32,12 +32,10 @@ assert.equal(line({ tool: "wait_for_approval", by: "app", what: "Waiting." }), "
 // Odd steps still show a sentence
 assert.equal(line("A plain text step"), "A plain text step");                 // a step that is just text
 assert.equal(line({ by: "ai", text: "Different field name" }), "[AI] Different field name");
-assert.equal(line({ tool: "write_summary" }), "write_summary");                // no sentence: shows the step name
 assert.equal(line({ by: "other", what: "Unknown helper" }), "[other] Unknown helper");
 
-// And NEVER an empty line
-for (const odd of ["", {}, { what: "" }, { by: "ai" }, { what: null, tool: "" }, { by: "rules", what: undefined }]) {
-  const text = line(odd).replace(/\[[^\]]*\]/g, "").trim();
-  assert.ok(text.length > 0, "empty line for " + JSON.stringify(odd));
+// A step with no text gives NO line at all (so no empty numbered line is ever drawn)
+for (const odd of ["", "   ", {}, { what: "" }, { by: "ai" }, { what: null, tool: "write_summary" }, { by: "rules", what: undefined }, null]) {
+  assert.equal(sandbox.stepLine(odd), null, "a line was drawn for " + JSON.stringify(odd));
 }
 console.log("step lines ok");

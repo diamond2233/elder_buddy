@@ -1,4 +1,6 @@
 """Tests for the assistant. The AI is faked, so no network and no API key are needed."""
+import re
+
 import httpx
 import pytest
 
@@ -656,6 +658,91 @@ def test_approving_does_not_add_a_medicine_that_is_already_on_the_list_under_ano
 
 def test_the_page_shows_the_list_and_the_flag_details():
     page = (Path(__file__).resolve().parent.parent / "web/js/assistant.js").read_text(encoding="utf-8")
-    assert "Already on your list: " in page and "plan.existing_medicines" in page
+    assert "Already on your list: " in page and "plan.already_listed" in page
     assert page.count("f.detail ?") == 2                  # ask-doctor cards and "good to know" cards show the detail line
-    assert "function stepLine(step)" in page and "plan.steps.map(stepLine)" in page
+    assert "function stepLine(step)" in page and ".map(stepLine).filter(Boolean)" in page
+
+
+# ---------- P8d: "what medicine should I take?" is a request for advice, not a plan ----------
+
+FEVER = "I have slight fever and vomit what medicine should I take"
+
+
+def count_plans(client, headers):
+    return len(client.get("/assistant/plans", headers=headers).json())
+
+
+def test_the_fever_text_gets_the_advice_message_and_no_plan(client, family, ai):
+    ai.items = []                                    # the AI finds no medicine in these words
+    r = client.post("/assistant/plan", json={"goal": FEVER}, headers=family["carer"])
+    assert r.status_code == 200
+    answer = r.json()
+    assert answer["kind"] == "advice"
+    assert answer["message"].startswith("Saathi cannot suggest medicines. For fever and vomiting please talk to a doctor or pharmacist.")
+    assert "If you already have a prescription, type the medicine names from the strip." in answer["message"]
+    # no plan to approve, no "unknown name" flag, nothing saved
+    for key in ("id", "flags", "items", "steps", "status"):
+        assert key not in answer
+    assert count_plans(client, family["carer"]) == 0
+    assert client.get("/medicines", headers=family["carer"]).json() == []
+
+
+def test_the_advice_message_names_no_medicine(client, family, ai):
+    ai.items = []
+    message = client.post("/assistant/plan", json={"goal": FEVER}, headers=family["elder"]).json()["message"].lower()
+    words = set(re.findall(r"[a-z]+", message))
+    assert not (words & set(rules.DRUGS)), words & set(rules.DRUGS)
+
+
+def test_advice_even_if_the_ai_calls_a_symptom_a_medicine_or_is_down(client, family, ai):
+    ai.items = [item("fever", None), item("vomit", None)]    # the AI wrongly lists symptoms as medicines
+    assert client.post("/assistant/plan", json={"goal": FEVER}, headers=family["elder"]).json()["kind"] == "advice"
+    ai.down = True                                            # keyword reader finds nothing
+    assert client.post("/assistant/plan", json={"goal": FEVER + " now"}, headers=family["elder"]).json()["kind"] == "advice"
+    assert client.post("/assistant/plan", json={"goal": "my head hurts, I have a headache"}, headers=family["elder"]).json()["kind"] == "advice"
+    assert count_plans(client, family["carer"]) == 0
+
+
+def test_a_normal_plan_still_works_and_shows_no_already_listed(client, family, ai):
+    plan = make_plan(client, family["elder"], "amlodipine 5 mg and metformin 500 mg",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    assert "kind" not in plan and plan["status"] == "pending"
+    assert [i["name_as_said"] for i in plan["items"]] == ["amlodipine", "metformin"]
+    assert plan["already_listed"] == []
+    all_steps_are_sentences(plan)
+
+
+def test_a_medicine_with_a_symptom_word_is_still_a_plan(client, family, ai):
+    plan = make_plan(client, family["elder"], "metformin 500 mg twice daily for sugar, and I have a cough",
+                     [item("metformin", "500 mg")], ai)
+    assert "kind" not in plan and plan["items"][0]["generic_name"] == "metformin"
+
+
+def test_already_on_your_list_only_names_medicines_the_plan_repeats(client, family, ai):
+    for name in ("Ibuprofen", "Zinc"):
+        add_medicine(client, family["carer"], name=name, strength="10 mg")
+    plan = make_plan(client, family["elder"], "zinc 20 mg and metformin 500 mg",
+                     [item("zinc", "20 mg"), item("metformin", "500 mg")], ai)
+    assert plan["already_listed"] == ["Zinc"]                       # Ibuprofen is not repeated, so it is not listed
+    assert sorted(plan["existing_medicines"]) == ["Ibuprofen", "Zinc"]
+
+
+def test_the_fever_text_has_only_real_steps_when_made_into_a_plan(db, family, ai):
+    """build_plan called directly (no server). Even if a plan were built, every step is a non-empty string."""
+    from app.models import User
+    user = db.query(User).filter_by(name="Elder").one()
+    plan = assistant.build_plan(db, user, "I want to feel better")      # a plan with nothing understood
+    all_steps_are_sentences(plan)
+    assert all(isinstance(s["what"], str) and s["what"].strip() for s in plan["steps"])
+    assert assistant._only_real_steps([{"tool": "x", "by": "app", "what": ""}, {"tool": "y"}, "text",
+                                       {"tool": "z", "by": "app", "what": "Done."}]) == [{"tool": "z", "by": "app", "what": "Done."}]
+    fever = assistant.build_plan(db, user, FEVER)
+    assert fever["kind"] == "advice"
+
+
+def test_the_page_shows_the_advice_without_an_approve_button():
+    page = (Path(__file__).resolve().parent.parent / "web/js/assistant.js").read_text(encoding="utf-8")
+    start = page.index("function adviceView(answer)")
+    advice = page[start:page.index("function showPlan(plan)")]
+    assert "answer.message" in advice and "Approve" not in advice
+    assert 'plan.kind === "advice"' in page
