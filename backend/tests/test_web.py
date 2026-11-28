@@ -143,7 +143,8 @@ def test_embed_mode_hides_the_web_bars_and_talks_to_the_app():
 def test_phone_app_files_exist_and_settings_are_right():
     import json
     for name in ["App.js", "src/config.js", "src/storage.js", "src/api.js", "src/theme.js",
-                 "src/screens/LoginScreen.js", "src/screens/WebScreen.js", "src/screens/ProfileScreen.js"]:
+                 "src/screens/LoginScreen.js", "src/screens/WebScreen.js", "src/screens/ProfileScreen.js",
+                 "src/notifications.js", "src/sync.js", "src/screens/LockScreen.js"]:
         assert (MOBILE / name).is_file(), name
     expo = json.loads((MOBILE / "app.json").read_text(encoding="utf-8"))["expo"]
     assert expo["name"] == "Saathi" and expo["slug"] == "saathi"
@@ -188,3 +189,69 @@ def test_phone_build_folders_and_secrets_are_not_committed():
     for path in ("mobile/node_modules/x", "mobile/.expo/x", "mobile/dist/x", ".env"):
         result = subprocess.run(["git", "check-ignore", "-q", path], cwd=root)
         assert result.returncode == 0, f"{path} is not git-ignored"
+
+
+# ---------- P5: data_changed message, fingerprint lock, dose reminders ----------
+
+def test_web_pages_tell_the_app_when_data_changes():
+    common = (WEB / "js/common.js").read_text(encoding="utf-8")
+    # Sent after a successful call that is not a GET, and only inside the app
+    assert 'embed && (opt.method || "GET").toUpperCase() !== "GET") postToApp({ type: "data_changed" })' in common
+    # ...and only after the error check, so a failed call sends nothing
+    assert common.index("throw new ApiError(messageFor") < common.index('type: "data_changed"')
+    screen = (MOBILE / "src/screens/WebScreen.js").read_text(encoding="utf-8")
+    assert 'message.type === "data_changed"' in screen and "refreshReminders()" in screen
+
+
+def test_phone_settings_and_native_config():
+    import json
+    config = (MOBILE / "src/config.js").read_text(encoding="utf-8")
+    assert "export const LOCK_AFTER_SECONDS = 30;" in config
+    expo = json.loads((MOBILE / "app.json").read_text(encoding="utf-8"))["expo"]
+    notifications_plugin = [p for p in expo["plugins"] if isinstance(p, list) and p[0] == "expo-notifications"]
+    assert notifications_plugin and notifications_plugin[0][1]["color"] == "#0f766e"  # the teal
+    packages = json.loads((MOBILE / "package.json").read_text(encoding="utf-8"))["dependencies"]
+    assert "expo-notifications" in packages and "expo-local-authentication" in packages
+
+
+def test_reminders_use_the_current_expo_apis():
+    notes = (MOBILE / "src/notifications.js").read_text(encoding="utf-8")
+    assert "shouldShowBanner: true" in notes and "shouldShowList: true" in notes
+    assert "shouldShowAlert" not in notes                          # the old, deprecated name
+    assert "AndroidImportance.HIGH" in notes and 'CHANNEL_ID = "doses"' in notes
+    assert "SchedulableTriggerInputTypes.DATE" in notes and "channelId: CHANNEL_ID" in notes
+    # the channel is made BEFORE the permission question (Android 13 needs that)
+    assert notes.index("await ensureChannel();", notes.index("export async function askPermission")) < notes.index("requestPermissionsAsync")
+    sync = (MOBILE / "src/sync.js").read_text(encoding="utf-8")
+    for text in ('"dose-"', '"nudge-"', "saveCache", "cancelOurs", "scheduleAll", "REMINDER_FOLLOWUP_MINUTES"):
+        assert text in sync, text
+
+
+def test_fingerprint_lock_rules():
+    lock = (MOBILE / "src/screens/LockScreen.js").read_text(encoding="utf-8")
+    assert "hasHardwareAsync" in lock and "isEnrolledAsync" in lock and "authenticateAsync" in lock
+    assert "Saathi is locked" in lock and "Unlock with fingerprint" in lock and "Use my PIN instead" in lock
+    assert "login(name, pin)" in lock                               # the PIN is checked with POST /auth/token
+    app = (MOBILE / "App.js").read_text(encoding="utf-8")
+    assert 'user.role === "caregiver" && enabled' in app            # elders are never locked
+    assert "LOCK_AFTER_SECONDS" in app and 'status === "loggedOut") return <LoginScreen />' in app
+    assert app.index('status === "loggedOut"') < app.index("if (locked)")  # never locked on the login screen
+
+
+def test_the_pin_is_never_saved_on_the_phone():
+    for name in ("storage.js", "App.js", "screens/LockScreen.js", "screens/LoginScreen.js", "sync.js"):
+        code = (MOBILE / "src" / name if name != "App.js" else MOBILE / "App.js").read_text(encoding="utf-8")
+        assert not re.search(r"(AsyncStorage|SecureStore)\.\w+\([^)]*\bpin\b", code, re.I), name
+        assert not re.search(r"saathi_\w*pin", code, re.I), name
+
+
+def test_reminder_logic_works():
+    # Runs mobile/src/sync.js (buildReminders) in Node with the phone libraries stubbed out
+    import subprocess
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = Path(__file__).resolve().parent / "phone_logic_check.mjs"
+    result = subprocess.run([node, "--no-warnings", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "phone logic ok" in result.stdout

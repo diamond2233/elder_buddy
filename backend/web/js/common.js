@@ -186,6 +186,8 @@
     let data = null;
     try { data = await response.json(); } catch (e) { /* some replies have no body */ }
     if (!response.ok) throw new ApiError(messageFor(response.status, data), response.status);
+    // Inside the app: tell it when something was saved or changed, so it can refresh its reminders
+    if (embed && (opt.method || "GET").toUpperCase() !== "GET") postToApp({ type: "data_changed" });
     return data;
   }
 

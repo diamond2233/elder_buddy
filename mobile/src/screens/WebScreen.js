@@ -8,12 +8,15 @@ import { cleanServerUrl } from "../config";
 import { useApp } from "../theme";
 import { BigButton } from "./LoginScreen";
 
-// The web page can ask us to switch tab: {type: "navigate", to: "today"}
+// Messages the web page can send us:
+//   {type: "unauthorized"}          the login ran out
+//   {type: "navigate", to: "today"} switch to another tab
+//   {type: "data_changed"}          a dose or medicine was changed (so reminders must be set again)
 const TABS = { dashboard: "Dashboard", today: "Today", medicines: "Medicines", assistant: "Assistant" };
 
 export default function WebScreen({ route, navigation }) {
   const { path } = route.params;
-  const { colors, resolvedTheme, serverUrl, token, signOut } = useApp();
+  const { colors, resolvedTheme, serverUrl, token, signOut, refreshReminders } = useApp();
   const base = cleanServerUrl(serverUrl);
   const webRef = useRef(null);
   const [failed, setFailed] = useState(false); // did the page fail to load?
@@ -70,6 +73,8 @@ export default function WebScreen({ route, navigation }) {
     }
     if (message.type === "unauthorized") {
       signOut(); // the login ran out: go back to the login screen
+    } else if (message.type === "data_changed") {
+      refreshReminders(); // a dose or medicine changed: set the reminders again
     } else if (message.type === "navigate" && TABS[message.to]) {
       const wanted = TABS[message.to];
       if (navigation.getState().routeNames.includes(wanted)) navigation.navigate(wanted); // elders have no Dashboard

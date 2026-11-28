@@ -70,3 +70,8 @@ export async function login(name, pin) {
 export async function me(token) {
   return send("/me", { token });
 }
+
+// Read something from the server (needs the login token). Used by the reminders.
+export async function getJson(path, token) {
+  return send(path, { token });
+}

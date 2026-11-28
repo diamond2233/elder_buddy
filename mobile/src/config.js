@@ -10,3 +10,10 @@ export function cleanServerUrl(text) {
   if (!/^https?:\/\//i.test(url)) url = "http://" + url; // people often forget "http://"
   return url.replace(/\/+$/, ""); // no slash at the end
 }
+
+// Fingerprint lock (caregivers): lock again when the app was in the background longer than this
+export const LOCK_AFTER_SECONDS = 30;
+
+// Dose reminders: how many days ahead to schedule (today + tomorrow), and the gentle follow-up delay
+export const REMINDER_DAYS = 2;
+export const REMINDER_FOLLOWUP_MINUTES = 15;

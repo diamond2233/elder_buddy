@@ -34,3 +34,57 @@ export async function getThemeMode() {
 export async function saveThemeMode(mode) {
   await AsyncStorage.setItem(THEME_KEY, mode);
 }
+
+// ---------- Settings added for the fingerprint lock and the dose reminders ----------
+// None of these are secret (the PIN is NEVER saved), so plain storage is fine.
+
+const USER_NAME_KEY = "saathi_user_name";
+const LOCK_KEY = "saathi_lock_enabled";
+const REMINDERS_KEY = "saathi_reminders_enabled";
+const INTRO_KEY = "saathi_reminder_intro_done";
+const CACHE_PREFIX = "saathi_cache_";
+
+// The user's name, so the lock screen can check the PIN with the server
+export async function saveUserName(name) {
+  await AsyncStorage.setItem(USER_NAME_KEY, name);
+}
+export async function getUserName() {
+  return AsyncStorage.getItem(USER_NAME_KEY);
+}
+
+// Fingerprint lock: ON unless the user switched it off
+export async function getLockEnabled() {
+  return (await AsyncStorage.getItem(LOCK_KEY)) !== "off";
+}
+export async function saveLockEnabled(on) {
+  await AsyncStorage.setItem(LOCK_KEY, on ? "on" : "off");
+}
+
+// Dose reminders: ON unless the user switched it off
+export async function getRemindersEnabled() {
+  return (await AsyncStorage.getItem(REMINDERS_KEY)) !== "off";
+}
+export async function saveRemindersEnabled(on) {
+  await AsyncStorage.setItem(REMINDERS_KEY, on ? "on" : "off");
+}
+
+// Has the friendly "Saathi will remind you" screen been shown already?
+export async function getIntroDone() {
+  return (await AsyncStorage.getItem(INTRO_KEY)) === "yes";
+}
+export async function saveIntroDone() {
+  await AsyncStorage.setItem(INTRO_KEY, "yes");
+}
+
+// A saved copy of the last data from the server, with the time it was saved
+// ("today" and "medicines"). Phase 6 (offline mode) will read these.
+export async function saveCache(name, data) {
+  await AsyncStorage.setItem(CACHE_PREFIX + name, JSON.stringify({ savedAt: new Date().toISOString(), data }));
+}
+export async function getCache(name) {
+  const text = await AsyncStorage.getItem(CACHE_PREFIX + name);
+  return text ? JSON.parse(text) : null; // { savedAt, data } or null
+}
+export async function clearCache() {
+  await AsyncStorage.multiRemove([CACHE_PREFIX + "today", CACHE_PREFIX + "medicines"]);
+}
