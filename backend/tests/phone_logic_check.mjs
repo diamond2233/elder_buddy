@@ -20,6 +20,19 @@ const STUBS = {
     multiRemove: async (keys) => { keys.forEach((k) => globalThis.__store.delete(k)); },
   };`,
   "expo-secure-store": "export const getItemAsync = async () => null; export const setItemAsync = async () => {}; export const deleteItemAsync = async () => {};",
+  // For connectivity.js: the app state (foreground / background) and NetInfo are steered by the test
+  react: "export const useState = (v) => [v, () => {}]; export const useEffect = () => {};",
+  "react-native": `export const AppState = {
+    get currentState() { return globalThis.__appState; },
+    addEventListener: (type, callback) => {
+      globalThis.__appListeners.push(callback);
+      return { remove() { globalThis.__appListeners = globalThis.__appListeners.filter((l) => l !== callback); } };
+    },
+  };`,
+  "@react-native-community/netinfo": `export default {
+    fetch: async () => globalThis.__net,
+    addEventListener: (callback) => { globalThis.__netListeners.push(callback); return () => {}; },
+  };`,
   // The notifications file: only records what sync.js asks it to do
   "./notifications": `
     export const cancelReminders = async (ids) => { globalThis.__spy.cancelled.push(...ids); };
@@ -268,7 +281,146 @@ const waiting = async () => (await storage.getQueue()).map((i) => i.doseId + ":"
 }
 
 // =====================================================================
-// 3. The "Read aloud" text of the web pages
+// 3. Offline detection (connectivity.js): the heartbeat and its rules
+// =====================================================================
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const warnings = [];
+  const realWarn = console.warn;
+  console.warn = (...parts) => { warnings.push(parts.join(" ")); };
+  const healthy = { status: 200, body: { status: "ok", app: "Saathi" } };
+  let runNumber = 0;
+  const freshConnectivity = async (settings = {}) => {
+    globalThis.__appState = "active";
+    globalThis.__appListeners = [];
+    globalThis.__netListeners = [];
+    globalThis.__net = { isConnected: true };
+    const c = await import(src("connectivity.js") + "?run=" + ++runNumber); // a new copy: starts online with 0 failures
+    c.configure({ everyMs: 30, timeoutMs: 60, ...settings });
+    const changes = [];
+    c.subscribe((value) => changes.push(value));
+    return { c, changes };
+  };
+
+  // --- 2 failed checks in a row = offline (ONE failure is not enough); 1 success = online again
+  {
+    const { c, changes } = await freshConnectivity();
+    fakeServer(noConnection);
+    assert.equal(await c.checkNow(), false);
+    assert.equal(c.isOnline(), true, "one failed check must not flip the screen");
+    assert.deepEqual(changes, []);
+    assert.equal(await c.checkNow(), false);
+    assert.equal(c.isOnline(), false, "2 failed checks in a row = offline");
+    assert.deepEqual(changes, [false]);
+    await c.checkNow();
+    assert.deepEqual(changes, [false], "staying offline is not announced again");
+
+    fakeServer(() => healthy);
+    assert.equal(await c.checkNow(), true);
+    assert.equal(c.isOnline(), true, "1 good check = online again");
+    assert.deepEqual(changes, [false, true]);
+
+    // the two failures must be IN A ROW: failure, success, failure is still online
+    fakeServer(noConnection); await c.checkNow();
+    fakeServer(() => healthy); await c.checkNow();
+    fakeServer(noConnection); await c.checkNow();
+    assert.equal(c.isOnline(), true);
+    // and a server error (500) on /health counts as a failure too
+    fakeServer(() => 500); await c.checkNow();
+    assert.equal(c.isOnline(), false);
+  }
+
+  // --- A reply that takes too long is a failure
+  {
+    const { c } = await freshConnectivity({ timeoutMs: 40 });
+    globalThis.fetch = (url, options) => new Promise((resolve, reject) => {
+      options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+    const started = Date.now();
+    assert.equal(await c.checkNow(), false);
+    assert.ok(Date.now() - started < 1000, "gave up at the time limit");
+    await c.checkNow();
+    assert.equal(c.isOnline(), false);
+  }
+
+  // --- A page that fails to load (markOffline) goes offline AT ONCE, and 1 good check brings it back
+  {
+    const { c, changes } = await freshConnectivity();
+    c.markOffline("the page could not load: net::ERR_CONNECTION_REFUSED");
+    assert.equal(c.isOnline(), false);
+    fakeServer(() => healthy);
+    await c.checkNow();
+    assert.deepEqual(changes, [false, true]);
+  }
+
+  // --- "The phone has no connection" is offline at once, without even asking the server
+  {
+    const { c } = await freshConnectivity();
+    const calls = fakeServer(() => healthy);
+    globalThis.__net = { isConnected: false };
+    assert.equal(await c.checkNow(), false);
+    assert.equal(c.isOnline(), false);
+    assert.equal(calls.length, 0);
+    globalThis.__net = { isConnected: true };
+  }
+
+  // --- Callers at the same moment share ONE check
+  {
+    const { c } = await freshConnectivity();
+    const calls = fakeServer(async () => { await sleep(20); return healthy; });
+    await Promise.all([c.checkNow(), c.checkNow(), c.checkNow()]);
+    assert.equal(calls.length, 1);
+  }
+
+  // --- The heartbeat: runs by itself, finds a dead server WITHOUT any page failing, stops in the
+  //     background, starts again (with an immediate check) in the foreground
+  {
+    const { c, changes } = await freshConnectivity({ everyMs: 30 });
+    const calls = fakeServer(noConnection);
+    const stop = c.startConnectivity();
+    await sleep(10);
+    assert.ok(calls.length >= 1, "it checks right away");
+    await sleep(160);
+    assert.ok(calls.length >= 4, "and keeps checking by itself");
+    assert.equal(c.isOnline(), false, "a stopped server is noticed by the heartbeat alone");
+    assert.deepEqual(changes, [false]);
+
+    // the server comes back: noticed by the next beat
+    fakeServer(() => healthy);
+    await sleep(100);
+    assert.equal(c.isOnline(), true);
+
+    // background: the beats stop
+    globalThis.__appListeners.forEach((listener) => listener("background"));
+    const counter = fakeServer(() => healthy);
+    await sleep(120);
+    assert.equal(counter.length, 0, "no checks while the app is in the background");
+
+    // foreground: one check right away, then the beats go on
+    globalThis.__appListeners.forEach((listener) => listener("active"));
+    await sleep(10);
+    assert.ok(counter.length >= 1, "an immediate check when the app comes back");
+    await sleep(100);
+    assert.ok(counter.length >= 3);
+
+    // stopping (log out) ends it all
+    stop();
+    const after = counter.length;
+    await sleep(100);
+    assert.equal(counter.length, after);
+  }
+
+  // --- Every change is logged with a "Saathi:" line, with the reason
+  console.warn = realWarn;
+  assert.ok(warnings.some((w) => w.startsWith("Saathi: connection is now OFFLINE (")));
+  assert.ok(warnings.some((w) => w.startsWith("Saathi: connection is back ONLINE (")));
+  assert.ok(warnings.some((w) => w.includes("server check failed (1 of 2)")));
+  assert.ok(warnings.some((w) => w.includes("the page could not load")));
+  assert.ok(warnings.some((w) => w.includes("the phone has no connection")));
+}
+
+// =====================================================================
+// 4. The "Read aloud" text of the web pages
 // =====================================================================
 {
   // Run common.js in a bare sandbox (no page), then use the builders it exposes

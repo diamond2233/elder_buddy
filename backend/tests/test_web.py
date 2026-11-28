@@ -323,10 +323,10 @@ def test_the_app_speaks_what_the_web_pages_ask():
 def test_offline_mode_pieces_are_in_place():
     connectivity = (MOBILE / "src/connectivity.js").read_text(encoding="utf-8")
     assert "export function useOnline" in connectivity and "export async function isServerReachable" in connectivity
-    assert "net.isConnected === false" in connectivity and "CHECK_EVERY_MS = 15000" in connectivity
+    assert "net.isConnected === false" in connectivity
     assert "isInternetReachable" not in connectivity.replace("not enough", "")  # a LAN-only server must still count as online
     api = (MOBILE / "src/api.js").read_text(encoding="utf-8")
-    assert re.search(r'send\("/health", \{ baseUrl: serverUrl, timeoutMs: 5000 \}\)', api)  # "unreachable" = no answer in 5 s
+    assert re.search(r'health\(serverUrl, timeoutMs = 5000\)', api) and 'timeoutMs: timeoutMs' in api  # no answer in time = unreachable
     offline = (MOBILE / "src/screens/OfflineTodayScreen.js").read_text(encoding="utf-8")
     for text in ("No connection. Showing your saved schedule from",
                  "No saved schedule for today.", "Connect to refresh.",
@@ -364,3 +364,37 @@ def test_notification_tap_is_registered_once_and_remembered_for_later():
     assert app.count("console.warn(\"Saathi:") >= 6                       # logs at each step
     notes = (MOBILE / "src/notifications.js").read_text(encoding="utf-8")
     assert "getLastNotificationResponseAsync" in notes and 'data.screen === "Today"' in notes
+
+
+# ---------- P6 fix: reliable offline detection ----------
+
+def test_heartbeat_settings_and_rules():
+    config = (MOBILE / "src/config.js").read_text(encoding="utf-8")
+    assert "HEARTBEAT_EVERY_MS = 10000" in config                         # every 10 seconds
+    assert "HEALTH_TIMEOUT_MS = 4000" in config                           # 4 second limit
+    assert "FAILS_BEFORE_OFFLINE = 2" in config                           # 2 failures in a row = offline
+    connectivity = (MOBILE / "src/connectivity.js").read_text(encoding="utf-8")
+    assert "health(await getServerUrl(), settings.timeoutMs)" in connectivity
+    assert "setInterval(checkNow, settings.everyMs)" in connectivity       # always, not only while offline
+    assert "AppState.addEventListener" in connectivity and "stopBeating" in connectivity   # foreground only
+    assert "export function markOffline" in connectivity                   # a failed page goes offline at once
+    # every change is logged, with the reason
+    assert 'console.warn("Saathi: connection "' in connectivity
+    assert "server check failed (" in connectivity
+
+
+def test_every_tab_checks_the_connection_and_shows_the_offline_strip():
+    app = (MOBILE / "App.js").read_text(encoding="utf-8")
+    assert "screenListeners" in app and "connectivity.checkNow()" in app   # on every tab focus
+    offline = (MOBILE / "src/screens/OfflineTodayScreen.js").read_text(encoding="utf-8")
+    assert "export function OfflineStrip" in offline and "No connection" in offline
+    for name in ("WebScreen.js", "ProfileScreen.js"):                       # all five tabs (4 web + Profile)
+        assert "<OfflineStrip />" in (MOBILE / "src/screens" / name).read_text(encoding="utf-8"), name
+
+
+def test_a_failed_page_load_means_offline_at_once():
+    screen = (MOBILE / "src/screens/WebScreen.js").read_text(encoding="utf-8")
+    assert 'markOffline("the page could not load: "' in screen              # onError
+    assert "if (status >= 500) markOffline(" in screen                      # onHttpError, server errors
+    # the page loads again by itself when the connection comes back
+    assert "if (online && failed) tryAgain();" in screen

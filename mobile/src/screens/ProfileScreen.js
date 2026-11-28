@@ -7,6 +7,7 @@ import * as notifications from "../notifications";
 import { useApp } from "../theme";
 import { BigButton, ServerAddress } from "./LoginScreen";
 import { fingerprintStatus } from "./LockScreen";
+import { OfflineStrip } from "./OfflineTodayScreen";
 
 const THEME_NAMES = { light: "Light", dark: "Dark", auto: "Auto (follows your phone)" };
 
@@ -113,6 +114,8 @@ export default function ProfileScreen() {
   }
 
   return (
+    <View style={{ flex: 1, backgroundColor: colors.bg }}>
+    <OfflineStrip />
     <ScrollView style={{ backgroundColor: colors.bg }} contentContainerStyle={{ padding: 16, gap: 12 }}>
       <View style={{ backgroundColor: colors.card, borderColor: colors.border, borderWidth: 1, borderRadius: 16, padding: 20 }}>
         <Text style={{ fontSize: 28, fontWeight: "800", color: colors.text }}>{me.name}</Text>
@@ -181,5 +184,6 @@ export default function ProfileScreen() {
 
       <Text style={{ fontSize: 16, color: colors.muted, textAlign: "center", marginTop: 8 }}>Saathi does not give medical advice.</Text>
     </ScrollView>
+    </View>
   );
 }

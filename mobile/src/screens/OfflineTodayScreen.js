@@ -5,6 +5,7 @@
 // The saved copy is made by sync.js every time the app talks to the server.
 import React, { useCallback, useEffect, useState } from "react";
 import { ScrollView, Text, View } from "react-native";
+import { useOnline } from "../connectivity";
 import * as speech from "../speech";
 import * as storage from "../storage";
 import { queueLength, recordOfflineAction } from "../sync";
@@ -99,6 +100,18 @@ function OfflineBanner({ text, onRetry }) {
         {text}
       </Text>
       <BigButton label="Check connection" kind="secondary" onPress={onRetry} />
+    </View>
+  );
+}
+
+// A thin strip at the top of EVERY tab while offline (nothing at all when online)
+export function OfflineStrip() {
+  const { colors } = useApp();
+  const online = useOnline();
+  if (online) return null;
+  return (
+    <View accessibilityRole="alert" style={{ backgroundColor: colors.warnSoft, borderBottomColor: colors.warn, borderBottomWidth: 2, paddingVertical: 4, paddingHorizontal: 16 }}>
+      <Text style={{ fontSize: 16, fontWeight: "700", color: colors.text, textAlign: "center" }}>{"! No connection"}</Text>
     </View>
   );
 }

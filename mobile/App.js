@@ -50,6 +50,12 @@ function Tabs({ pendingTab }) {
   return (
     <Tab.Navigator
       initialRouteName={start}
+      // Every time a tab is opened, check the connection right away (not only on the 10 second heartbeat)
+      screenListeners={{
+        focus: () => {
+          connectivity.checkNow();
+        },
+      }}
       screenOptions={{
         headerStyle: { backgroundColor: colors.card },
         headerTintColor: colors.text,

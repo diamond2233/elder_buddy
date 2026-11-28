@@ -5,11 +5,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Platform, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import { useIsFocused } from "@react-navigation/native";
-import { checkNow, useOnline } from "../connectivity";
+import { checkNow, markOffline, useOnline } from "../connectivity";
 import { cleanServerUrl } from "../config";
 import * as speech from "../speech";
 import { useApp } from "../theme";
-import { NeedsConnection, OfflineMedicines, OfflineToday } from "./OfflineTodayScreen";
+import { NeedsConnection, OfflineMedicines, OfflineStrip, OfflineToday } from "./OfflineTodayScreen";
 
 // Messages the web page can send us:
 //   {type: "unauthorized"}          the login ran out
@@ -108,9 +108,14 @@ export default function WebScreen({ route, navigation }) {
     const retry = async () => {
       if (await checkNow()) tryAgain();
     };
-    if (kind === "today") return <OfflineToday retry={retry} />;
-    if (kind === "medicines") return <OfflineMedicines retry={retry} />;
-    return <NeedsConnection navigation={navigation} retry={retry} />;
+    const screen =
+      kind === "today" ? <OfflineToday retry={retry} /> : kind === "medicines" ? <OfflineMedicines retry={retry} /> : <NeedsConnection navigation={navigation} retry={retry} />;
+    return (
+      <View style={{ flex: 1, backgroundColor: colors.bg }}>
+        <OfflineStrip />
+        {screen}
+      </View>
+    );
   }
 
   const webView = (
@@ -122,17 +127,20 @@ export default function WebScreen({ route, navigation }) {
       injectedJavaScriptBeforeContentLoaded={beforeLoad}
       injectedJavaScript={afterLoad}
       onMessage={onMessage}
-      onError={() => {
+      // A page that fails to load means the server cannot be reached: go offline AT ONCE and show
+      // the offline screen. The heartbeat (connectivity.js) brings us back, and then the page reloads.
+      onError={(event) => {
         setRefreshing(false);
         setFailed(true);
-        checkNow(); // is the whole connection down?
+        markOffline("the page could not load: " + ((event.nativeEvent && event.nativeEvent.description) || "unknown error"));
       }}
       onHttpError={(event) => {
-        if (event.nativeEvent.statusCode >= 400) {
+        const status = event.nativeEvent.statusCode;
+        if (status >= 400) {
           setRefreshing(false);
           setFailed(true);
-          checkNow();
         }
+        if (status >= 500) markOffline("the server answered with an error (" + status + ")");
       }}
       onLoadEnd={() => setRefreshing(false)}
       onScroll={(event) => setAtTop(event.nativeEvent.contentOffset.y <= 0)}

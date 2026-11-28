@@ -40,10 +40,11 @@ async function send(path, { method = "GET", token, body, headers = {}, baseUrl, 
   }
 }
 
-// Is the server there? Used by "Test connection". Returns true or false.
-export async function health(serverUrl) {
+// Is the server there? Used by "Test connection" and the connection heartbeat. Returns true or false.
+// No answer within timeoutMs counts as "not there".
+export async function health(serverUrl, timeoutMs = 5000) {
   try {
-    const data = await send("/health", { baseUrl: serverUrl, timeoutMs: 5000 });
+    const data = await send("/health", { baseUrl: serverUrl, timeoutMs: timeoutMs });
     return !!data && data.status === "ok";
   } catch (error) {
     return false;
