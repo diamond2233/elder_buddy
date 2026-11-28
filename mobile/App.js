@@ -1,18 +1,21 @@
 // Saathi phone app.
 // A thin native shell: native login + native Profile, and the other tabs show our web screens.
 // This file holds the providers, the navigation, and the "who is logged in" state.
-// It also decides when to lock (caregivers) and when to refresh the dose reminders.
+// It also decides when to lock (caregivers), when to refresh the dose reminders,
+// and when to send the actions that were saved while offline.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, AppState, BackHandler, Text, useColorScheme, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import { Ionicons } from "@expo/vector-icons";
 import { DarkTheme, DefaultTheme, NavigationContainer, createNavigationContainerRef } from "@react-navigation/native";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 import { me as fetchMe } from "./src/api";
+import * as connectivity from "./src/connectivity";
 import { DEFAULT_SERVER_URL, LOCK_AFTER_SECONDS } from "./src/config";
 import * as notifications from "./src/notifications";
 import * as storage from "./src/storage";
-import { refreshAndSchedule } from "./src/sync";
+import { refreshAndSchedule, syncQueue } from "./src/sync";
 import { AppContext, DARK, LIGHT, useApp } from "./src/theme";
 import LockScreen from "./src/screens/LockScreen";
 import LoginScreen, { BigButton } from "./src/screens/LoginScreen";
@@ -22,33 +25,40 @@ import WebScreen from "./src/screens/WebScreen";
 const Tab = createBottomTabNavigator();
 const navigationRef = createNavigationContainerRef(); // lets us switch tabs from outside a screen
 
-// The tabs that show a web page. Caregivers get the extra Dashboard tab.
+// The tabs that show a web page. "title" is the full name (screen header); "label" is the short tab text.
+// Caregivers get the extra Dashboard tab ("Home").
 const WEB_TABS = [
-  { name: "Dashboard", label: "Dashboard", path: "/app/dashboard.html", caregiverOnly: true },
-  { name: "Today", label: "Today", path: "/app/today.html" },
-  { name: "Medicines", label: "Medicines", path: "/app/medicines.html" },
-  { name: "Assistant", label: "Ask Saathi", path: "/app/assistant.html" },
+  { name: "Dashboard", title: "Dashboard", label: "Home", icon: "home", kind: "dashboard", path: "/app/dashboard.html", caregiverOnly: true },
+  { name: "Today", title: "Today", label: "Today", icon: "today", kind: "today", path: "/app/today.html" },
+  { name: "Medicines", title: "Medicines", label: "Meds", icon: "medkit", kind: "medicines", path: "/app/medicines.html" },
+  { name: "Assistant", title: "Ask Saathi", label: "Ask", icon: "chatbubble-ellipses", kind: "assistant", path: "/app/assistant.html" },
 ];
 
-// The bottom tabs: text labels only, big touch targets, colours from our theme
-function Tabs() {
+// A tab icon from Ionicons (always shown together with a text label)
+function tabIcon(name) {
+  return ({ color, focused }) => <Ionicons name={focused ? name : name + "-outline"} size={26} color={color} />;
+}
+
+// The bottom tabs: icon + short text label, big touch targets, colours from our theme
+function Tabs({ pendingTab }) {
   const { colors, me } = useApp();
   const insets = useSafeAreaInsets();
   const webTabs = WEB_TABS.filter((tab) => !tab.caregiverOnly || me.role === "caregiver");
-  // Five tabs (caregiver) need slightly smaller labels than four (elder) to fit a small phone
-  const labelSize = webTabs.length >= 4 ? 14 : 16;
+  // If the app was opened by a reminder, start on that tab
+  const start = pendingTab.current && webTabs.some((tab) => tab.name === pendingTab.current) ? pendingTab.current : undefined;
 
   return (
     <Tab.Navigator
+      initialRouteName={start}
       screenOptions={{
         headerStyle: { backgroundColor: colors.card },
         headerTintColor: colors.text,
         headerTitleStyle: { fontSize: 22, fontWeight: "700" },
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.muted,
-        tabBarStyle: { backgroundColor: colors.card, borderTopColor: colors.border, height: 64 + insets.bottom, paddingBottom: insets.bottom },
+        tabBarStyle: { backgroundColor: colors.card, borderTopColor: colors.border, height: 68 + insets.bottom, paddingBottom: insets.bottom + 4, paddingTop: 6 },
         tabBarItemStyle: { justifyContent: "center" },
-        tabBarLabelStyle: { fontSize: labelSize, fontWeight: "700" },
+        tabBarLabelStyle: { fontSize: 15, fontWeight: "700" },
         tabBarAllowFontScaling: false,
       }}
     >
@@ -57,11 +67,11 @@ function Tabs() {
           key={tab.name}
           name={tab.name}
           component={WebScreen}
-          initialParams={{ path: tab.path }}
-          options={{ title: tab.label, tabBarLabel: tab.label }}
+          initialParams={{ path: tab.path, kind: tab.kind }}
+          options={{ title: tab.title, tabBarLabel: tab.label, tabBarIcon: tabIcon(tab.icon) }}
         />
       ))}
-      <Tab.Screen name="Profile" component={ProfileScreen} options={{ title: "Profile", tabBarLabel: "Profile" }} />
+      <Tab.Screen name="Profile" component={ProfileScreen} options={{ title: "Profile", tabBarLabel: "Profile", tabBarIcon: tabIcon("person") }} />
     </Tab.Navigator>
   );
 }
@@ -74,6 +84,23 @@ function OfflineScreen({ onRetry }) {
       <Text style={{ fontSize: 24, fontWeight: "700", color: colors.text, textAlign: "center" }}>Cannot reach Saathi. Check your internet.</Text>
       <BigButton label="Try again" onPress={onRetry} />
       <BigButton label="Log out" kind="secondary" onPress={signOut} />
+    </View>
+  );
+}
+
+// A short message at the top, like "Synced 2 changes"
+function Toast({ text }) {
+  const { colors } = useApp();
+  const insets = useSafeAreaInsets();
+  if (!text) return null;
+  return (
+    <View pointerEvents="none" style={{ position: "absolute", top: insets.top + 8, left: 16, right: 16 }}>
+      <Text
+        accessibilityLiveRegion="polite"
+        style={{ fontSize: 18, fontWeight: "700", textAlign: "center", color: colors.accentText, backgroundColor: colors.accent, borderRadius: 14, padding: 14, overflow: "hidden" }}
+      >
+        {text}
+      </Text>
     </View>
   );
 }
@@ -105,14 +132,20 @@ function Root({ status, locked, showIntro, onIntroDone, boot, pendingTab }) {
       ref={navigationRef}
       theme={navTheme}
       onReady={() => {
-        // The app was opened by tapping a reminder: go to Today
+        console.warn("Saathi: the tabs are ready" + (pendingTab.current ? " (a reminder was waiting: " + pendingTab.current + ")" : ""));
+        // The app was opened by tapping a reminder (or the lock was showing): go to Today now
         if (pendingTab.current) {
-          navigationRef.navigate(pendingTab.current);
+          try {
+            navigationRef.navigate(pendingTab.current);
+            console.warn("Saathi: opened the " + pendingTab.current + " tab");
+          } catch (error) {
+            console.warn("Saathi: could not open the " + pendingTab.current + " tab:", error && error.message);
+          }
           pendingTab.current = null;
         }
       }}
     >
-      <Tabs />
+      <Tabs pendingTab={pendingTab} />
     </NavigationContainer>
   );
 }
@@ -128,6 +161,8 @@ export default function App() {
   const [remindersEnabled, setRemindersEnabledState] = useState(true); // the "Dose reminders" setting
   const [locked, setLocked] = useState(false);
   const [showIntro, setShowIntro] = useState(false);
+  const [toast, setToast] = useState(""); // a short message like "Synced 2 changes"
+  const [syncVersion, setSyncVersion] = useState(0); // goes up after offline changes were sent, so web pages reload
   const pendingTab = useRef(null); // a tab to open as soon as the tabs are on screen
 
   // "Auto" follows the phone. The web screens always get the real choice ("light" or "dark").
@@ -180,7 +215,7 @@ export default function App() {
   // ---------- Log in / log out ----------
   async function signOut() {
     await storage.clearToken();
-    await storage.clearCache(); // do not leave medicine data behind
+    await storage.clearCache(); // do not leave medicine data behind (the waiting actions stay)
     try {
       await notifications.cancelOurs(); // and no reminders for the next person
     } catch (error) {
@@ -202,9 +237,39 @@ export default function App() {
     return result;
   }, []);
 
-  // After login and after each start: set the reminders
+  // ---------- Offline actions ----------
+  // Send the Taken / Skip actions saved while offline. Safe to call any time: it never runs twice at once.
+  const sendQueue = useCallback(async () => {
+    const t = latest.current.token;
+    if (!t) return;
+    try {
+      const result = await syncQueue(t);
+      if (result.stoppedBy === 401) {
+        await signOut(); // log in again; the waiting actions are kept
+      } else if (result.sent > 0) {
+        setToast("Synced " + result.sent + (result.sent === 1 ? " change" : " changes"));
+        setSyncVersion((v) => v + 1); // web screens reload with the new data
+        setTimeout(() => setToast(""), 4000);
+      }
+    } catch (error) {
+      console.warn("Saathi: could not send the waiting actions:", error && error.message);
+    }
+  }, []);
+
+  // After login and after each start: set the reminders, send waiting actions, watch the connection
   useEffect(() => {
-    if (status === "ready") refreshReminders();
+    if (status !== "ready") return;
+    refreshReminders();
+    sendQueue();
+    const stopWatching = connectivity.startConnectivity();
+    // The connection came back: send what is waiting
+    const stopListening = connectivity.subscribe((online) => {
+      if (online) sendQueue();
+    });
+    return () => {
+      stopWatching();
+      stopListening();
+    };
   }, [status]);
 
   // Ask for notification permission ONCE, with a friendly screen first (not while locked)
@@ -217,19 +282,32 @@ export default function App() {
     })();
   }, [status, locked, remindersEnabled]);
 
-  // Tapping a reminder opens the Today tab
-  useEffect(() => {
-    function openToday() {
-      if (navigationRef.isReady()) navigationRef.navigate("Today");
-      else pendingTab.current = "Today"; // the tabs are not on screen yet (locked, or just starting)
+  // ---------- Tapping a reminder opens the Today tab ----------
+  // Three ways in: tapped while the app runs, the app was closed and opened by the tap,
+  // and the app came back to the front. If the tabs are not on screen yet (the lock is showing,
+  // or the app is starting), we remember it and Tabs/onReady go to Today.
+  const goToToday = useCallback((why) => {
+    console.warn("Saathi: opening Today because: " + why);
+    if (navigationRef.isReady()) {
+      navigationRef.navigate("Today");
+      console.warn("Saathi: opened the Today tab");
+    } else {
+      pendingTab.current = "Today";
+      console.warn("Saathi: the tabs are not ready yet. Will open Today as soon as they are.");
     }
-    notifications.openedByReminder().then((opened) => {
-      if (opened) openToday();
-    });
-    return notifications.onReminderTap(openToday);
   }, []);
 
-  // ---------- Lock again after a while in the background ----------
+  useEffect(() => {
+    console.warn("Saathi: setting up reminder taps (this should print once per app start)");
+    const stop = notifications.onReminderTap(() => goToToday("a reminder was tapped"));
+    notifications.openedByReminder().then((opened) => {
+      console.warn("Saathi: was the app opened by a reminder? " + opened);
+      if (opened) goToToday("the app was opened by a reminder");
+    });
+    return stop;
+  }, []);
+
+  // ---------- When the app goes to the background and comes back ----------
   useEffect(() => {
     let leftAt = null;
     const subscription = AppState.addEventListener("change", (state) => {
@@ -239,9 +317,14 @@ export default function App() {
         const seconds = leftAt ? (Date.now() - leftAt) / 1000 : 0;
         leftAt = null;
         const now = latest.current;
+        notifications.openedByReminder().then((opened) => {
+          if (opened) goToToday("the app came to the front from a reminder");
+        });
         if (now.status !== "ready") return;
+        // Caregivers: lock again if we were away for a while
         if (seconds > LOCK_AFTER_SECONDS && needsLock(now.me, now.lockEnabled)) setLocked(true);
         refreshReminders(); // fresh data every time the app comes back
+        sendQueue(); // and send what was saved offline
       }
     });
     return () => subscription.remove();
@@ -264,6 +347,7 @@ export default function App() {
     serverUrl,
     lockEnabled,
     remindersEnabled,
+    syncVersion,
     refreshReminders,
     signOut,
     unlock: () => setLocked(false),
@@ -319,6 +403,7 @@ export default function App() {
           boot={boot}
           pendingTab={pendingTab}
         />
+        <Toast text={toast} />
       </AppContext.Provider>
     </SafeAreaProvider>
   );

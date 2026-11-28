@@ -144,7 +144,8 @@ def test_phone_app_files_exist_and_settings_are_right():
     import json
     for name in ["App.js", "src/config.js", "src/storage.js", "src/api.js", "src/theme.js",
                  "src/screens/LoginScreen.js", "src/screens/WebScreen.js", "src/screens/ProfileScreen.js",
-                 "src/notifications.js", "src/sync.js", "src/screens/LockScreen.js"]:
+                 "src/notifications.js", "src/sync.js", "src/screens/LockScreen.js",
+                 "src/connectivity.js", "src/speech.js", "src/screens/OfflineTodayScreen.js"]:
         assert (MOBILE / name).is_file(), name
     expo = json.loads((MOBILE / "app.json").read_text(encoding="utf-8"))["expo"]
     assert expo["name"] == "Saathi" and expo["slug"] == "saathi"
@@ -288,3 +289,78 @@ def test_notifications_never_crash_even_when_expo_notifications_fails():
     result = subprocess.run([node, "--no-warnings", str(script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "notification safety ok" in result.stdout
+
+
+# ---------- P6: offline mode, read aloud, tab bar, notification tap ----------
+
+def test_web_pages_have_a_read_aloud_button():
+    common = (WEB / "js/common.js").read_text(encoding="utf-8")
+    assert 'button("Read aloud"' in common and "readAloudButton" in common
+    assert 'postToApp({ type: "speak", text: text })' in common          # inside the app: the app speaks
+    assert "window.speechSynthesis" in common and '"en-IN"' in common    # in a browser: the browser's voice
+    # the button is on the Today screen and on the Ask Saathi plan, and reads built text (not the screen)
+    today = (WEB / "js/today.js").read_text(encoding="utf-8")
+    assistant = (WEB / "js/assistant.js").read_text(encoding="utf-8")
+    assert "Saathi.readAloudButton" in today and "Saathi.speech.today(todaysDoses)" in today
+    assert "Saathi.readAloudButton" in assistant and "Saathi.speech.plan(plan)" in assistant
+    for script in (today, assistant, common):
+        assert "innerText" not in script and "textContent;" not in script.replace("text = ", "")  # never reads the screen
+    # and the files really are served
+    assert "Read aloud" in web.get("/app/js/common.js").text
+    assert "readAloudButton" in web.get("/app/js/today.js").text
+
+
+def test_the_app_speaks_what_the_web_pages_ask():
+    screen = (MOBILE / "src/screens/WebScreen.js").read_text(encoding="utf-8")
+    assert 'message.type === "speak"' in screen and "speech.toggle(" in screen
+    assert "speech.stop()" in screen                                      # stops when leaving the screen
+    speech = (MOBILE / "src/speech.js").read_text(encoding="utf-8")
+    assert '"en-IN"' in speech and "Speech.stop()" in speech and "getAvailableVoicesAsync" in speech
+    offline = (MOBILE / "src/screens/OfflineTodayScreen.js").read_text(encoding="utf-8")
+    assert "Read aloud" in offline and "Stop reading" in offline and "speech.stop()" in offline
+
+
+def test_offline_mode_pieces_are_in_place():
+    connectivity = (MOBILE / "src/connectivity.js").read_text(encoding="utf-8")
+    assert "export function useOnline" in connectivity and "export async function isServerReachable" in connectivity
+    assert "net.isConnected === false" in connectivity and "CHECK_EVERY_MS = 15000" in connectivity
+    assert "isInternetReachable" not in connectivity.replace("not enough", "")  # a LAN-only server must still count as online
+    api = (MOBILE / "src/api.js").read_text(encoding="utf-8")
+    assert re.search(r'send\("/health", \{ baseUrl: serverUrl, timeoutMs: 5000 \}\)', api)  # "unreachable" = no answer in 5 s
+    offline = (MOBILE / "src/screens/OfflineTodayScreen.js").read_text(encoding="utf-8")
+    for text in ("No connection. Showing your saved schedule from",
+                 "No saved schedule for today.", "Connect to refresh.",
+                 "Saved on this phone. Will sync when the connection is back.",
+                 "This screen needs a connection. Your Today schedule still works offline.",
+                 "Open Today", "isToday(saved.savedAt)"):
+        assert text in offline, text
+    screen = (MOBILE / "src/screens/WebScreen.js").read_text(encoding="utf-8")
+    assert "!online || failed" in screen
+    for kind in ('kind === "today"', 'kind === "medicines"', "NeedsConnection"):
+        assert kind in screen, kind
+    app = (MOBILE / "App.js").read_text(encoding="utf-8")
+    assert "syncQueue(t)" in app and "Synced " in app and "connectivity.subscribe" in app
+    assert app.count("sendQueue()") >= 3                                  # start/login, connection back, foreground
+
+
+def test_tab_bar_uses_icons_and_short_labels():
+    app = (MOBILE / "App.js").read_text(encoding="utf-8")
+    assert 'from "@expo/vector-icons"' in app and "<Ionicons" in app
+    for label in ('label: "Home"', 'label: "Today"', 'label: "Meds"', 'label: "Ask"'):
+        assert label in app, label
+    # headers keep the full names
+    for title in ('title: "Dashboard"', 'title: "Medicines"', 'title: "Ask Saathi"'):
+        assert title in app, title
+    assert not re.search("[\U0001F300-\U0001FAFF\u2600-\u27BF]", app), "no emoji icons"
+    import json
+    assert "@expo/vector-icons" in json.loads((MOBILE / "package.json").read_text(encoding="utf-8"))["dependencies"]
+
+
+def test_notification_tap_is_registered_once_and_remembered_for_later():
+    app = (MOBILE / "App.js").read_text(encoding="utf-8")
+    assert app.count("notifications.onReminderTap(") == 1                 # registered once, at start
+    assert "openedByReminder()" in app and 'navigationRef.navigate("Today")' in app
+    assert "pendingTab.current = \"Today\"" in app and "initialRouteName={start}" in app   # kept while locked / starting
+    assert app.count("console.warn(\"Saathi:") >= 6                       # logs at each step
+    notes = (MOBILE / "src/notifications.js").read_text(encoding="utf-8")
+    assert "getLastNotificationResponseAsync" in notes and 'data.screen === "Today"' in notes

@@ -104,12 +104,13 @@ Saathi.start("assistant", function (main, me) {
     const parts = [];
 
     // Summary
-    parts.push(el("section", { class: "card" }, [
+    parts.push(el("section", { class: "card stack" }, [
       el("h2", { text: "Your draft plan" }),
       el("p", { text: plan.summary }),
       el("p", { class: "muted small", text: plan.source === "ai"
         ? "Your words were read by AI. The safety checks below were made by a fixed rules table, not by AI."
         : "The AI was not available, so a simple reader was used. The safety checks below still ran." }),
+      Saathi.readAloudButton(function () { return Saathi.speech.plan(plan); }),
     ]));
 
     // Things to ask the doctor

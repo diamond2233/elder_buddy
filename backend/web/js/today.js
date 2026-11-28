@@ -14,11 +14,15 @@ Saathi.start("today", function (main, me) {
 
   const progressText = el("p", { class: "big-time", text: "" });
   const progressFill = el("span");
-  const hello = el("section", { class: "card" }, [
-    el("h1", { text: greeting + ", " + me.name }),
-    el("p", { class: "muted", text: dateText }),
-    progressText,
-    el("div", { class: "progress", "aria-hidden": "true" }, [progressFill]),
+  let todaysDoses = []; // the latest list, so "Read aloud" always reads fresh data
+  const hello = el("section", { class: "card stack" }, [
+    el("div", {}, [
+      el("h1", { text: greeting + ", " + me.name }),
+      el("p", { class: "muted", text: dateText }),
+      progressText,
+      el("div", { class: "progress", "aria-hidden": "true" }, [progressFill]),
+    ]),
+    Saathi.readAloudButton(function () { return Saathi.speech.today(todaysDoses); }),
   ]);
 
   const errorBox = el("div");
@@ -43,6 +47,7 @@ Saathi.start("today", function (main, me) {
   }
 
   function draw(doses) {
+    todaysDoses = doses;
     const taken = doses.filter(function (d) { return d.status === "taken"; }).length;
     progressText.textContent = doses.length ? taken + " of " + doses.length + " taken" : "Nothing to take today";
     progressFill.style.width = doses.length ? Math.round((100 * taken) / doses.length) + "%" : "0%";

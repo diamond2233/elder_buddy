@@ -1,16 +1,36 @@
-// Checks the phone's reminder logic (mobile/src/sync.js, buildReminders) in plain Node.
-// The phone-only libraries are replaced by empty stand-ins, because only the date logic is tested here.
+// Checks the phone's logic (mobile/src/sync.js) in plain Node, without a phone:
+//   - buildReminders: which reminders exist
+//   - the offline action queue (flushQueue, recordOfflineAction, syncQueue), with a FAKE fetch
+//   - the "Read aloud" text builders of the web pages (backend/web/js/common.js)
+// Only the phone-only libraries are replaced by stand-ins. api.js, storage.js and config.js are the real files.
 // Run by tests/test_web.py (or by hand: node tests/phone_logic_check.mjs).
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { register } from "node:module";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import vm from "node:vm";
 
+const STUBS = {
+  // AsyncStorage kept in memory (globalThis.__store)
+  "@react-native-async-storage/async-storage": `export default {
+    getItem: async (k) => (globalThis.__store.has(k) ? globalThis.__store.get(k) : null),
+    setItem: async (k, v) => { globalThis.__store.set(k, v); },
+    removeItem: async (k) => { globalThis.__store.delete(k); },
+    multiRemove: async (keys) => { keys.forEach((k) => globalThis.__store.delete(k)); },
+  };`,
+  "expo-secure-store": "export const getItemAsync = async () => null; export const setItemAsync = async () => {}; export const deleteItemAsync = async () => {};",
+  // The notifications file: only records what sync.js asks it to do
+  "./notifications": `
+    export const cancelReminders = async (ids) => { globalThis.__spy.cancelled.push(...ids); };
+    export const cancelOurs = async () => { globalThis.__spy.cancelOurs++; };
+    export const scheduleAll = async (list) => { globalThis.__spy.scheduled.push(...list); };
+    export const getPermission = async () => ({ granted: true, canAskAgain: true });`,
+};
 const hooks = `
+const STUBS = ${JSON.stringify(STUBS)};
 export async function resolve(specifier, context, next) {
-  if (["./api", "./notifications", "./storage"].includes(specifier)) {
-    return { url: "data:text/javascript,export const getJson = () => {};", shortCircuit: true };
-  }
+  if (specifier in STUBS) return { url: "data:text/javascript," + encodeURIComponent(STUBS[specifier]), shortCircuit: true };
   // The phone code writes imports without ".js" (Metro allows it, Node does not)
   if (specifier.startsWith("./") && !/\\.\\w+$/.test(specifier)) return next(specifier + ".js", context);
   return next(specifier, context);
@@ -18,8 +38,12 @@ export async function resolve(specifier, context, next) {
 register("data:text/javascript," + encodeURIComponent(hooks), import.meta.url);
 
 const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"));
-const syncUrl = pathToFileURL(path.resolve(here, "../../mobile/src/sync.js")).href;
-const { buildReminders } = await import(syncUrl);
+const src = (name) => pathToFileURL(path.resolve(here, "../../mobile/src", name)).href;
+globalThis.__store = new Map();
+globalThis.__spy = { cancelled: [], cancelOurs: 0, scheduled: [] };
+const sync = await import(src("sync.js"));
+const storage = await import(src("storage.js"));
+const { buildReminders, flushQueue, queueAction, recordOfflineAction, syncQueue, doseReminderIds } = sync;
 
 const medicines = [
   { id: 1, name: "Amlodipine", strength: "5 mg", pills_per_dose: 1, with_food: false, times: ["08:00"] },
@@ -27,6 +51,10 @@ const medicines = [
 ];
 const dose = (name, time, status) => ({ id: 1, medicine_name: name, strength: "", time, with_food: false, status });
 const ids = (list) => list.map((r) => r.id);
+
+// =====================================================================
+// 1. buildReminders
+// =====================================================================
 
 // --- 09:00 on 28 Nov: Amlodipine already taken, Metformin 08:00 missed, Metformin 20:00 pending
 const now = new Date(2026, 10, 28, 9, 0);
@@ -74,5 +102,211 @@ assert.deepEqual(buildReminders({ medicines: [], doses: [], now }), []);
 // --- No strength: the title has no extra space
 const plain = buildReminders({ medicines: [{ id: 9, name: "Zinc", strength: "", pills_per_dose: 1, with_food: false, times: ["21:00"] }], doses: [], now });
 assert.equal(plain[0].title, "Time for Zinc");
+
+// --- The ids used to cancel one dose are the same ids buildReminders makes
+assert.deepEqual(doseReminderIds(2, "20:00", now), ["dose-2-2026-11-28-20:00", "nudge-2-2026-11-28-20:00"]);
+
+// =====================================================================
+// 2. The offline action queue, with a fake fetch
+// =====================================================================
+
+// A fake server. handler(method, path) returns a status number, {status, body}, or throws (= no connection).
+function fakeServer(handler) {
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    const method = options.method || "GET";
+    const pathName = new URL(url).pathname;
+    calls.push(method + " " + pathName);
+    let reply = await handler(method, pathName);
+    if (typeof reply === "number") reply = { status: reply };
+    return { ok: reply.status >= 200 && reply.status < 300, status: reply.status, json: async () => reply.body ?? { detail: "reply " + reply.status } };
+  };
+  return calls;
+}
+const noConnection = () => { throw new TypeError("Network request failed"); };
+const doseId = (pathName) => Number(pathName.split("/")[2]);
+
+async function seed(items) {
+  globalThis.__store.clear();
+  for (const [id, action] of items) await queueAction(id, action);
+}
+const waiting = async () => (await storage.getQueue()).map((i) => i.doseId + ":" + i.action);
+
+// --- Order is kept, 200 removes items, "skip" uses /skip
+{
+  await seed([[1, "taken"], [2, "skip"], [3, "taken"]]);
+  const calls = fakeServer(() => 200);
+  const result = await flushQueue("token");
+  assert.deepEqual(calls, ["POST /doses/1/taken", "POST /doses/2/skip", "POST /doses/3/taken"]);
+  assert.deepEqual(result, { sent: 3, dropped: 0, handled: 3, remaining: 0, stoppedBy: null });
+  assert.deepEqual(await waiting(), []);
+}
+
+// --- 409 (already done on the server) also removes the item, but is not counted as "sent"
+{
+  await seed([[1, "taken"], [2, "taken"]]);
+  fakeServer((method, p) => (doseId(p) === 1 ? 409 : 200));
+  const result = await flushQueue("token");
+  assert.equal(result.sent, 1);
+  assert.equal(result.handled, 2);
+  assert.deepEqual(await waiting(), []);
+}
+
+// --- A network error stops the flush and keeps that item and every item after it
+{
+  await seed([[1, "taken"], [2, "skip"], [3, "taken"]]);
+  const calls = fakeServer((method, p) => (doseId(p) === 2 ? noConnection() : 200));
+  const result = await flushQueue("token");
+  assert.deepEqual(calls, ["POST /doses/1/taken", "POST /doses/2/skip"], "item 3 must not be tried");
+  assert.equal(result.stoppedBy, 0);
+  assert.equal(result.sent, 1);
+  assert.deepEqual(await waiting(), ["2:skip", "3:taken"]);
+  // ...and when the connection is back, the rest goes out
+  fakeServer(() => 200);
+  assert.equal((await flushQueue("token")).sent, 2);
+  assert.deepEqual(await waiting(), []);
+}
+
+// --- 404 (the dose is gone) drops the item and carries on
+{
+  await seed([[1, "taken"], [2, "taken"]]);
+  const calls = fakeServer((method, p) => (doseId(p) === 1 ? 404 : 200));
+  const result = await flushQueue("token");
+  assert.equal(calls.length, 2);
+  assert.equal(result.dropped, 1);
+  assert.equal(result.sent, 1);
+  assert.deepEqual(await waiting(), []);
+}
+
+// --- 401 stops and keeps EVERYTHING (the user must log in again)
+{
+  await seed([[1, "taken"], [2, "skip"]]);
+  const calls = fakeServer(() => 401);
+  const result = await flushQueue("token");
+  assert.equal(calls.length, 1);
+  assert.equal(result.stoppedBy, 401);
+  assert.equal(result.sent, 0);
+  assert.deepEqual(await waiting(), ["1:taken", "2:skip"]);
+}
+
+// --- A server error (500) also stops and keeps the item
+{
+  await seed([[1, "taken"], [2, "taken"]]);
+  const calls = fakeServer(() => 500);
+  const result = await flushQueue("token");
+  assert.equal(calls.length, 1);
+  assert.equal(result.stoppedBy, 500);
+  assert.deepEqual(await waiting(), ["1:taken", "2:taken"]);
+}
+
+// --- Two flushes at the same time never send anything twice
+{
+  await seed([[1, "taken"], [2, "taken"]]);
+  const calls = fakeServer(async () => { await new Promise((r) => setTimeout(r, 20)); return 200; });
+  const [a, b] = await Promise.all([flushQueue("token"), flushQueue("token")]);
+  assert.equal(calls.length, 2, "each action is sent exactly once");
+  assert.equal(a, b, "the second call shares the first flush");
+  assert.deepEqual(await waiting(), []);
+  // after it finished, a new flush works again
+  await queueAction(3, "taken");
+  fakeServer(() => 200);
+  assert.equal((await flushQueue("token")).sent, 1);
+}
+
+// --- An action added WHILE sending is not lost
+{
+  await seed([[1, "taken"]]);
+  fakeServer(async (method, p) => { if (doseId(p) === 1) await queueAction(9, "skip"); return 200; });
+  await flushQueue("token");
+  assert.deepEqual(await waiting(), ["9:skip"]);
+}
+
+// --- Taken / Skip while offline: saved copy changed, reminders cancelled, queued
+{
+  globalThis.__store.clear();
+  globalThis.__spy.cancelled.length = 0;
+  await storage.saveCache("today", [
+    { id: 5, medicine_name: "Metformin", strength: "500 mg", time: "08:00", with_food: true, status: "pending" },
+    { id: 6, medicine_name: "Metformin", strength: "500 mg", time: "20:00", with_food: true, status: "pending" },
+  ]);
+  await storage.saveCache("medicines", [{ id: 2, name: "Metformin", pills_per_dose: 2, stock: 6, refill_threshold: 3, low_stock: false, times: ["08:00", "20:00"] }]);
+  const savedAt = (await storage.getCache("today")).savedAt;
+  const when = new Date(2026, 10, 28, 7, 55);
+
+  await recordOfflineAction({ id: 5, medicine_name: "metformin", time: "08:00" }, "taken", when);
+  let today = await storage.getCache("today");
+  assert.equal(today.data[0].status, "taken");
+  assert.equal(today.data[1].status, "pending");
+  assert.equal(today.savedAt, savedAt, "the time the copy was saved does not change");
+  assert.deepEqual(globalThis.__spy.cancelled, ["dose-2-2026-11-28-08:00", "nudge-2-2026-11-28-08:00"]);
+  let meds = await storage.getCache("medicines");
+  assert.equal(meds.data[0].stock, 4, "taking a dose uses up tablets, like the server does");
+  assert.equal(meds.data[0].low_stock, false);
+
+  await recordOfflineAction({ id: 6, medicine_name: "Metformin", time: "20:00" }, "skip", when);
+  today = await storage.getCache("today");
+  assert.equal(today.data[1].status, "skipped");
+  assert.equal((await storage.getCache("medicines")).data[0].stock, 4, "skipping does not use tablets");
+  assert.deepEqual(await waiting(), ["5:taken", "6:skip"]);
+}
+
+// --- syncQueue: after a good flush the data and reminders are refreshed; after a failed one they are not
+{
+  await seed([[1, "taken"]]);
+  globalThis.__spy.scheduled.length = 0;
+  const calls = fakeServer((method, p) => (method === "GET" ? { status: 200, body: [] } : 200));
+  const result = await syncQueue("token");
+  assert.equal(result.sent, 1);
+  assert.deepEqual(calls, ["POST /doses/1/taken", "GET /today", "GET /medicines"]);
+  assert.ok((await storage.getCache("today")).savedAt, "the saved copy is updated");
+
+  await seed([[1, "taken"]]);
+  const calls2 = fakeServer(noConnection);
+  await syncQueue("token");
+  assert.deepEqual(calls2, ["POST /doses/1/taken"], "no refresh after a failed flush");
+  assert.deepEqual(await waiting(), ["1:taken"]);
+}
+
+// =====================================================================
+// 3. The "Read aloud" text of the web pages
+// =====================================================================
+{
+  // Run common.js in a bare sandbox (no page), then use the builders it exposes
+  const sandbox = {
+    console,
+    document: { documentElement: { setAttribute() {}, getAttribute() { return null; }, removeAttribute() {} }, addEventListener() {}, getElementById() { return null; }, body: { getAttribute() { return null; } } },
+    location: { search: "", pathname: "/app/today.html" },
+  };
+  sandbox.window = sandbox;
+  sandbox.matchMedia = () => ({ matches: false, addEventListener() {} });
+  sandbox.addEventListener = () => {};
+  const store = { getItem() { return null; }, setItem() {}, removeItem() {} };
+  sandbox.localStorage = store;
+  sandbox.sessionStorage = store;
+  vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.resolve(here, "../web/js/common.js"), "utf8"), sandbox);
+  const speech = sandbox.Saathi.speech;
+
+  const text = speech.today([
+    { medicine_name: "Amlodipine", strength: "5 mg", time: "08:00", with_food: false, status: "taken" },
+    { medicine_name: "Metformin", strength: "500 mg", time: "20:00", with_food: true, status: "pending" },
+  ]);
+  assert.equal(text, "You have 2 medicines today. 8:00 AM, Amlodipine 5 mg. Status: taken. 8:00 PM, Metformin 500 mg. Take with food. Status: not taken yet.");
+  assert.equal(speech.today([]), "You have no medicines today.");
+  assert.ok(speech.today([{ medicine_name: "Zinc", strength: "", time: "13:30", with_food: false, status: "missed" }]).startsWith("You have 1 medicine today. 1:30 PM, Zinc."));
+
+  const plan = {
+    summary: "I found 2 medicines.",
+    flags: [
+      { severity: "ask_doctor", title: "Pain tablets and BP medicines", question_for_doctor: "Is this fine for me?", why: "NOT READ ALOUD" },
+      { severity: "info", title: "Many medicines", question_for_doctor: "Can I have a review?" },
+    ],
+  };
+  assert.equal(speech.plan(plan), "I found 2 medicines. Things to ask your doctor or pharmacist. Pain tablets and BP medicines. Ask: Is this fine for me?");
+  assert.equal(speech.plan({ summary: "Nothing found.", flags: [] }), "Nothing found.");
+  // In a bare sandbox there is no voice, so there is no button (the page then hides it)
+  assert.equal(sandbox.Saathi.canSpeak(), false);
+  assert.equal(sandbox.Saathi.readAloudButton(() => "x"), null);
+}
 
 console.log("phone logic ok");

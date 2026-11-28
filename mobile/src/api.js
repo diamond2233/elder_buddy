@@ -43,7 +43,7 @@ async function send(path, { method = "GET", token, body, headers = {}, baseUrl, 
 // Is the server there? Used by "Test connection". Returns true or false.
 export async function health(serverUrl) {
   try {
-    const data = await send("/health", { baseUrl: serverUrl, timeoutMs: 6000 });
+    const data = await send("/health", { baseUrl: serverUrl, timeoutMs: 5000 });
     return !!data && data.status === "ok";
   } catch (error) {
     return false;
@@ -74,4 +74,9 @@ export async function me(token) {
 // Read something from the server (needs the login token). Used by the reminders.
 export async function getJson(path, token) {
   return send(path, { token });
+}
+
+// Send an action (like marking a dose taken). Needs the login token.
+export async function postJson(path, token) {
+  return send(path, { method: "POST", token });
 }

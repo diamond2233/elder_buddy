@@ -98,6 +98,17 @@ async function allOurs() {
   }
 }
 
+// Cancel specific reminders by id (used when a dose is taken while offline)
+export async function cancelReminders(ids) {
+  for (const id of ids) {
+    try {
+      await Notifications.cancelScheduledNotificationAsync(id);
+    } catch (error) {
+      console.warn("Saathi: could not cancel " + id + ":", error && error.message);
+    }
+  }
+}
+
 export async function cancelOurs() {
   const ours = await allOurs();
   for (const n of ours) {
@@ -117,7 +128,7 @@ export async function scheduleAll(reminders) {
     try {
       await Notifications.scheduleNotificationAsync({
         identifier: r.id,
-        content: { title: r.title, body: r.body, data: { screen: "Today" } },
+        content: { title: r.title, body: r.body, data: { screen: "Today", reminder: r.id } },
         trigger: triggerFor(r.date),
       });
     } catch (error) {
@@ -150,9 +161,15 @@ export async function sendTestReminder() {
 
 // ---------- Opening the app from a reminder ----------
 
+// Is this tap on one of OUR reminders? We check the id AND the "screen" data we put in each reminder,
+// so it still works if the phone (or Expo Go) changes the id.
 function fromReminder(response) {
-  const id = response && response.notification && response.notification.request && response.notification.request.identifier;
-  return !!id && (isOurs(id) || id === "test-reminder");
+  const request = response && response.notification && response.notification.request;
+  const id = request && request.identifier;
+  const data = request && request.content && request.content.data;
+  const ours = (!!id && (isOurs(id) || id === "test-reminder")) || (!!data && data.screen === "Today");
+  console.warn("Saathi: a notification was tapped. id=" + id + ", ours=" + ours);
+  return ours;
 }
 
 // Call back when the user taps a reminder while the app is running. Returns a function that stops listening.
@@ -161,6 +178,7 @@ export function onReminderTap(callback) {
     const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
       if (fromReminder(response)) callback();
     });
+    console.warn("Saathi: the reminder-tap listener is registered");
     return () => subscription.remove();
   } catch (error) {
     console.warn("Saathi: could not listen for reminder taps:", error && error.message);
@@ -168,10 +186,11 @@ export function onReminderTap(callback) {
   }
 }
 
-// Was the app OPENED by tapping a reminder? (checked once at start)
+// Was the app OPENED by tapping a reminder? (checked at start, and again each time the app comes to the front)
 export async function openedByReminder() {
   try {
     const response = await Notifications.getLastNotificationResponseAsync();
+    if (!response) return false;
     if (!fromReminder(response)) return false;
     await Notifications.clearLastNotificationResponseAsync(); // so it is not used twice
     return true;

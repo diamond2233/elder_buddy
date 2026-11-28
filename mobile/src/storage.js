@@ -88,3 +88,27 @@ export async function getCache(name) {
 export async function clearCache() {
   await AsyncStorage.multiRemove([CACHE_PREFIX + "today", CACHE_PREFIX + "medicines"]);
 }
+
+// Change the saved copy but KEEP the time it was saved ("change" gets the data and returns the new data)
+export async function updateCache(name, change) {
+  const saved = await getCache(name);
+  if (!saved) return null;
+  saved.data = change(saved.data);
+  await AsyncStorage.setItem(CACHE_PREFIX + name, JSON.stringify(saved));
+  return saved;
+}
+
+// ---------- The action queue: Taken / Skip done while offline, waiting to be sent ----------
+const QUEUE_KEY = "saathi_action_queue";
+
+export async function getQueue() {
+  try {
+    const list = JSON.parse((await AsyncStorage.getItem(QUEUE_KEY)) || "[]");
+    return Array.isArray(list) ? list : [];
+  } catch (error) {
+    return [];
+  }
+}
+export async function saveQueue(list) {
+  await AsyncStorage.setItem(QUEUE_KEY, JSON.stringify(list));
+}

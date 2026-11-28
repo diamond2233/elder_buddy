@@ -62,6 +62,67 @@
     }
   }, true);
 
+  // ---------- Read aloud ----------
+  // Inside the app we ask the app to speak (it has the phone's voice). In a browser we use the
+  // browser's own voice when it has one. Tapping the button again stops the voice.
+
+  function canSpeak() {
+    return embed || !!window.speechSynthesis;
+  }
+
+  function speak(text) {
+    if (embed) {
+      postToApp({ type: "speak", text: text });
+      return;
+    }
+    if (!window.speechSynthesis) return;
+    if (window.speechSynthesis.speaking) {  // already reading: stop
+      window.speechSynthesis.cancel();
+      return;
+    }
+    const voice = new window.SpeechSynthesisUtterance(text);
+    voice.lang = "en-IN";  // the browser uses another voice if it has no Indian English
+    window.speechSynthesis.speak(voice);
+  }
+
+  // Reading stops when you leave the page
+  window.addEventListener("pagehide", function () {
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+  });
+
+  const SPEECH_STATUS = { taken: "taken", skipped: "skipped", missed: "missed", pending: "not taken yet" };
+
+  // What "Read aloud" says on the Today screen. Built from the data, never by reading the screen.
+  function speechForToday(doses) {
+    if (!doses.length) return "You have no medicines today.";
+    const parts = ["You have " + doses.length + (doses.length === 1 ? " medicine" : " medicines") + " today."];
+    doses.forEach(function (d) {
+      const name = [d.medicine_name, d.strength].filter(Boolean).join(" ");
+      parts.push(formatTime(d.time) + ", " + name + "." + (d.with_food ? " Take with food." : "") +
+        " Status: " + (SPEECH_STATUS[d.status] || d.status) + ".");
+    });
+    return parts.join(" ");
+  }
+
+  // What "Read aloud" says on a plan: the summary, then each "ask your doctor or pharmacist" item
+  function speechForPlan(plan) {
+    const parts = [plan.summary];
+    const ask = plan.flags.filter(function (f) { return f.severity === "ask_doctor"; });
+    if (ask.length) {
+      parts.push("Things to ask your doctor or pharmacist.");
+      ask.forEach(function (f) { parts.push(f.title + ". Ask: " + f.question_for_doctor); });
+    }
+    return parts.join(" ");
+  }
+
+  // A labelled "Read aloud" button. getText is called when it is pressed (so it reads the latest data).
+  // Returns nothing if this browser cannot speak.
+  function readAloudButton(getText) {
+    if (!canSpeak()) return null;
+    return button("Read aloud", "secondary", function () { speak(getText()); },
+      { "aria-label": "Read aloud. Tap again to stop." });
+  }
+
   // ---------- Building the page safely ----------
   // el("p", {class: "muted", text: "Hello"}, [child, child])
   // All text goes in with textContent, so a medicine called "<script>" is just shown as text.
@@ -354,5 +415,7 @@
     button: button, formatTime: formatTime, start: start, loadMe: loadMe,
     getToken: getToken, setToken: setToken, logout: logout, setTheme: setTheme,
     isEmbed: embed, go: go, postToApp: postToApp,
+    speak: speak, canSpeak: canSpeak, readAloudButton: readAloudButton,
+    speech: { today: speechForToday, plan: speechForPlan },
   };
 })();
