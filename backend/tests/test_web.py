@@ -219,7 +219,7 @@ def test_reminders_use_the_current_expo_apis():
     assert "shouldShowBanner: true" in notes and "shouldShowList: true" in notes
     assert "shouldShowAlert" not in notes                          # the old, deprecated name
     assert "AndroidImportance.HIGH" in notes and 'CHANNEL_ID = "doses"' in notes
-    assert "SchedulableTriggerInputTypes.DATE" in notes and "channelId: CHANNEL_ID" in notes
+    assert "SchedulableTriggerInputTypes.DATE" in notes and "trigger.channelId = CHANNEL_ID" in notes
     # the channel is made BEFORE the permission question (Android 13 needs that)
     assert notes.index("await ensureChannel();", notes.index("export async function askPermission")) < notes.index("requestPermissionsAsync")
     sync = (MOBILE / "src/sync.js").read_text(encoding="utf-8")
@@ -255,3 +255,36 @@ def test_reminder_logic_works():
     result = subprocess.run([node, "--no-warnings", str(script)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "phone logic ok" in result.stdout
+
+
+# ---------- P5 fix: the notification channel must never crash the app ----------
+
+def test_notification_channel_is_minimal_and_failures_are_caught():
+    notes = (MOBILE / "src/notifications.js").read_text(encoding="utf-8")
+    call = re.search(r"setNotificationChannelAsync\(CHANNEL_ID, \{(.*?)\}\)", notes, re.S).group(1)
+    # only the two required options (name, importance)
+    assert re.findall(r"(\w+):", call) == ["name", "importance"], call
+    for risky in ("sound", "audioAttributes", "bypassDnd", "lockscreenVisibility", "vibrationPattern", "lightColor", "null"):
+        assert risky not in call, risky
+    # Expo Go is detected with expo-constants, and the real dependency is declared
+    assert 'Constants.executionEnvironment === "storeClient"' in notes
+    import json
+    assert "expo-constants" in json.loads((MOBILE / "package.json").read_text(encoding="utf-8"))["dependencies"]
+    # Every function that calls expo-notifications has a catch, so it cannot reject
+    for chunk in re.split(r"\n(?=export (?:async )?function |async function |function )", notes):
+        if "await Notifications." in chunk or "Notifications.add" in chunk:
+            assert "catch (error)" in chunk, chunk.splitlines()[0]
+    sync = (MOBILE / "src/sync.js").read_text(encoding="utf-8")
+    assert ".catch((error)" in sync and "saveCache" in sync
+
+
+def test_notifications_never_crash_even_when_expo_notifications_fails():
+    # Runs the real notifications.js in Node against a fake expo-notifications that fails like Expo Go did
+    import subprocess
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = Path(__file__).resolve().parent / "phone_notifications_check.mjs"
+    result = subprocess.run([node, "--no-warnings", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "notification safety ok" in result.stdout

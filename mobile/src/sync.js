@@ -65,8 +65,12 @@ async function refresh(token) {
   }
 
   // 2. Keep a saved copy with the time (offline mode will use it later)
-  await storage.saveCache("today", doses);
-  await storage.saveCache("medicines", medicines);
+  try {
+    await storage.saveCache("today", doses);
+    await storage.saveCache("medicines", medicines);
+  } catch (error) {
+    console.warn("Saathi: could not save the data copy:", error && error.message); // reminders can still be set
+  }
 
   try {
     // 3. Reminders switched off: make sure none are left
@@ -83,14 +87,19 @@ async function refresh(token) {
     await notifications.scheduleAll(reminders);
     return { ok: true, scheduled: reminders.filter((r) => r.id.startsWith("dose-")).length };
   } catch (error) {
-    return { ok: false, message: error.message };
+    console.warn("Saathi: could not set the reminders:", error && error.message);
+    return { ok: false, message: error && error.message };
   }
 }
 
-// Only one refresh runs at a time, so two quick calls cannot mix up the reminders
+// Only one refresh runs at a time, so two quick calls cannot mix up the reminders.
+// This never rejects: a problem is logged as a warning and the app keeps running.
 let queue = Promise.resolve();
 export function refreshAndSchedule(token) {
-  const run = queue.then(() => refresh(token));
-  queue = run.catch(() => {});
+  const run = queue.then(() => refresh(token)).catch((error) => {
+    console.warn("Saathi: reminder refresh failed:", error && error.message);
+    return { ok: false, message: error && error.message };
+  });
+  queue = run;
   return run;
 }

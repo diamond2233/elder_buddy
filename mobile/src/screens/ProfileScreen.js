@@ -94,8 +94,8 @@ export default function ProfileScreen() {
         setTestNote("Notifications are turned off for Saathi. Please turn them on in your phone settings.");
         return;
       }
-      await notifications.sendTestReminder();
-      setTestNote("A test reminder will arrive in 10 seconds.");
+      const sent = await notifications.sendTestReminder();
+      setTestNote(sent ? "A test reminder will arrive in 10 seconds." : "Could not send a test reminder. Please try again.");
       refreshReminders().then(loadReminderInfo);
     } catch (error) {
       setTestNote("Could not send a test reminder. Please try again.");
