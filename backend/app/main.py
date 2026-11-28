@@ -1,10 +1,14 @@
+import mimetypes
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordRequestForm
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -247,3 +251,31 @@ def adherence(days: int = Query(7, ge=1, le=90), user: User = Depends(require_ro
               db: Session = Depends(get_db)):
     services.mark_missed(db, user.household_id)  # make sure late doses are counted
     return services.adherence(db, user.household_id, days)
+
+
+# ---------- Web screens (plain HTML, CSS and JavaScript in backend/web) ----------
+
+# Windows can guess the wrong type for these files, so we say it ourselves
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class WebFiles(StaticFiles):
+    """Serves the web folder. Pages are always re-checked, and may only load files from this server."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"  # so a phone never shows an old screen
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'")
+        return response
+
+
+@app.get("/", include_in_schema=False)
+def open_app():
+    return RedirectResponse("/app/index.html")
+
+
+app.mount("/app", WebFiles(directory=WEB_DIR, html=True), name="web")

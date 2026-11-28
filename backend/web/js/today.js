@@ -1,0 +1,108 @@
+/* Today screen: the doses to take today, with big Taken / Skip buttons.
+   It reloads itself every 60 seconds so "Missed" shows up without any button press. */
+Saathi.start("today", function (main, me) {
+  const el = Saathi.el;
+  const api = Saathi.api;
+  const clear = Saathi.clear;
+
+  let loadedOnce = false;  // has the list been shown at least once?
+
+  // ---------- The top card: greeting, date and "2 of 3 taken" ----------
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
+  const dateText = new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
+
+  const progressText = el("p", { class: "big-time", text: "" });
+  const progressFill = el("span");
+  const hello = el("section", { class: "card" }, [
+    el("h1", { text: greeting + ", " + me.name }),
+    el("p", { class: "muted", text: dateText }),
+    progressText,
+    el("div", { class: "progress", "aria-hidden": "true" }, [progressFill]),
+  ]);
+
+  const errorBox = el("div");
+  const list = el("div", { class: "stack" });
+  clear(main);
+  main.appendChild(el("div", { class: "stack" }, [hello, errorBox, list]));
+
+  // ---------- Loading and drawing ----------
+
+  async function load() {
+    try {
+      const doses = await api("/today");
+      clear(errorBox);
+      draw(doses);
+      loadedOnce = true;
+    } catch (e) {
+      if (e.status === 401) return;
+      if (!loadedOnce) clear(list);  // nothing to show yet, so remove the "Loading" line
+      clear(errorBox);
+      errorBox.appendChild(Saathi.message(e.message, "error"));  // later failures keep the old list on screen
+    }
+  }
+
+  function draw(doses) {
+    const taken = doses.filter(function (d) { return d.status === "taken"; }).length;
+    progressText.textContent = doses.length ? taken + " of " + doses.length + " taken" : "Nothing to take today";
+    progressFill.style.width = doses.length ? Math.round((100 * taken) / doses.length) + "%" : "0%";
+
+    clear(list);
+    if (!doses.length) {
+      list.appendChild(el("div", { class: "card empty" }, [
+        el("p", { text: "No medicines for today." }),
+        el("p", { class: "small", text: "Your caregiver can add medicines on the Medicines page." }),
+      ]));
+      return;
+    }
+    doses.forEach(function (dose) { list.appendChild(doseCard(dose)); });
+  }
+
+  // ---------- One card per dose ----------
+
+  function doseCard(dose) {
+    const done = dose.status === "taken" || dose.status === "skipped";
+    const badges = [Saathi.statusBadge(dose.status)];
+    if (dose.with_food) badges.unshift(Saathi.badge("With food", "plain"));
+
+    const parts = [
+      el("h3", { text: dose.medicine_name }),
+      el("p", { class: "big-time", text: Saathi.formatTime(dose.time) }),
+      dose.strength ? el("p", { class: "muted", text: dose.strength }) : null,
+      el("div", { class: "row" }, badges),
+    ];
+
+    if (dose.status === "pending") {
+      const takenBtn = Saathi.button("Taken", "big", function () { act(dose, "taken", buttons); }, { "aria-label": "Mark " + dose.medicine_name + " as taken" });
+      const skipBtn = Saathi.button("Skip", "secondary", function () { act(dose, "skip", buttons); }, { "aria-label": "Skip " + dose.medicine_name });
+      const buttons = [takenBtn, skipBtn];
+      parts.push(el("div", { class: "stack" }, buttons));
+    } else if (dose.status === "missed") {
+      const nowBtn = Saathi.button("Take it now", "big", function () { act(dose, "taken", buttons); }, { "aria-label": "Take " + dose.medicine_name + " now" });
+      const buttons = [nowBtn];
+      parts.push(el("div", { class: "stack" }, buttons));
+    }
+    return el("article", { class: "card" + (done ? " card-done" : "") }, parts);
+  }
+
+  // "taken" or "skip": send it, then reload the list
+  async function act(dose, what, buttons) {
+    buttons.forEach(function (b) { b.disabled = true; });  // stop double taps
+    try {
+      await api("/doses/" + dose.id + "/" + what, { method: "POST" });
+    } catch (e) {
+      if (e.status === 401) return;
+      clear(errorBox);
+      errorBox.appendChild(Saathi.message(e.message, "error"));
+    }
+    await load();
+  }
+
+  // ---------- Keep it fresh ----------
+  setInterval(load, 60000);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) load(); });
+
+  // First load: show a friendly waiting line
+  list.appendChild(el("p", { class: "muted", role: "status", text: "Loading your medicines..." }));
+  return load();
+});

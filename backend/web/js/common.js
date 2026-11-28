@@ -1,0 +1,315 @@
+/* Saathi shared code. Plain JavaScript, no libraries.
+   Every page loads this file first. It gives each page:
+     - el(): builds page elements safely (text is never turned into HTML)
+     - api(): talks to the backend and handles login and errors
+     - theme, top bar, bottom menu, and the login / home logic
+   The phone app can call window.Saathi.setToken(...) and window.Saathi.setTheme(...). */
+(function () {
+  "use strict";
+
+  const TOKEN_KEY = "saathi_token";   // where the login token is kept
+  const THEME_KEY = "saathi_theme";
+  const ME_KEY = "saathi_me";         // cached copy of /me for this tab
+
+  // ---------- Browser storage (can fail in private mode, so always wrapped) ----------
+
+  function read(kind, key) {
+    try { return (kind === "session" ? window.sessionStorage : window.localStorage).getItem(key); }
+    catch (e) { return null; }
+  }
+
+  function write(kind, key, value) {
+    try {
+      const store = kind === "session" ? window.sessionStorage : window.localStorage;
+      if (value === null || value === undefined) store.removeItem(key); else store.setItem(key, value);
+    } catch (e) { /* storage not available: ignore */ }
+  }
+
+  // ---------- Building the page safely ----------
+  // el("p", {class: "muted", text: "Hello"}, [child, child])
+  // All text goes in with textContent, so a medicine called "<script>" is just shown as text.
+
+  function addChild(node, child) {
+    if (child === null || child === undefined || child === false) return;
+    if (Array.isArray(child)) child.forEach(function (c) { addChild(node, c); });
+    else if (child.nodeType) node.appendChild(child);
+    else node.appendChild(document.createTextNode(String(child)));
+  }
+
+  function el(tag, props, children) {
+    const node = document.createElement(tag);
+    const p = props || {};
+    Object.keys(p).forEach(function (key) {
+      const value = p[key];
+      if (value === null || value === undefined) return;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else if (key === "for") node.htmlFor = value;
+      else if (key.indexOf("on") === 0) node.addEventListener(key.slice(2), value);
+      else if (key in node) node[key] = value;
+      else node.setAttribute(key, value);
+    });
+    addChild(node, children);
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  // ---------- Small building blocks used on many pages ----------
+
+  function badge(text, kind) {
+    return el("span", { class: "badge badge-" + (kind || "plain"), text: text });
+  }
+
+  // Status always has a word AND a symbol, never colour alone
+  function statusBadge(status) {
+    const map = {
+      taken: ["✓ Taken", "ok"],
+      missed: ["! Missed", "bad"],
+      skipped: ["– Skipped", "plain"],
+      pending: ["○ Pending", "warn"],
+    };
+    const pair = map[status] || [status, "plain"];
+    return badge(pair[0], pair[1]);
+  }
+
+  function message(text, kind) {
+    const isError = kind === "error";
+    return el("div", { class: "note note-" + (kind || "ok"), role: isError ? "alert" : "status", text: text });
+  }
+
+  function button(label, kind, onclick, extra) {
+    const props = Object.assign({ type: "button", class: "btn" + (kind ? " btn-" + kind : ""), text: label, onclick: onclick }, extra || {});
+    return el("button", props);
+  }
+
+  // "08:00" -> "8:00 AM" (easier to read than 24-hour time)
+  function formatTime(hhmm) {
+    const parts = String(hhmm).split(":");
+    let hour = parseInt(parts[0], 10);
+    const suffix = hour >= 12 ? "PM" : "AM";
+    hour = hour % 12 || 12;
+    return hour + ":" + parts[1] + " " + suffix;
+  }
+
+  // ---------- Login token ----------
+
+  function getToken() { return read("local", TOKEN_KEY); }
+
+  function setToken(token) {
+    write("local", TOKEN_KEY, token || null);
+    write("session", ME_KEY, null);  // forget the cached user
+  }
+
+  function goLogin() {
+    setToken(null);
+    if (location.pathname.indexOf("login.html") === -1) location.href = "login.html";
+  }
+
+  function logout() { goLogin(); }
+
+  // ---------- Talking to the backend ----------
+
+  class ApiError extends Error {
+    constructor(text, status) { super(text); this.status = status; }
+  }
+
+  // Turn an error reply into a plain sentence
+  function messageFor(status, data) {
+    if (data && typeof data.detail === "string") return data.detail;
+    if (status === 422) return "Please check what you typed and try again.";
+    if (status === 403) return "You are not allowed to do this.";
+    if (status === 404) return "We could not find that.";
+    return "Something went wrong. Please try again.";
+  }
+
+  // api("/today")  or  api("/medicines", {method: "POST", json: {...}})
+  async function api(path, options) {
+    const opt = options || {};
+    const headers = {};
+    const token = getToken();
+    if (token) headers["Authorization"] = "Bearer " + token;
+    let body;
+    if (opt.form) body = new URLSearchParams(opt.form);                     // login form
+    else if (opt.json !== undefined) { headers["Content-Type"] = "application/json"; body = JSON.stringify(opt.json); }
+
+    let response;
+    try {
+      response = await fetch(path, { method: opt.method || "GET", headers: headers, body: body });
+    } catch (e) {
+      throw new ApiError("Cannot reach Saathi. Check your internet.", 0);
+    }
+    if (response.status === 401 && !opt.noRedirect) {  // token missing or expired: log in again
+      goLogin();
+      throw new ApiError("Please log in again.", 401);
+    }
+    let data = null;
+    try { data = await response.json(); } catch (e) { /* some replies have no body */ }
+    if (!response.ok) throw new ApiError(messageFor(response.status, data), response.status);
+    return data;
+  }
+
+  // Who is logged in? Asked once, then kept for this tab.
+  async function loadMe() {
+    const cached = read("session", ME_KEY);
+    if (cached) {
+      try { return JSON.parse(cached); } catch (e) { /* ignore a broken copy */ }
+    }
+    const me = await api("/me");
+    write("session", ME_KEY, JSON.stringify(me));
+    return me;
+  }
+
+  // ---------- Theme (light, dark or follow the phone) ----------
+
+  function effectiveTheme() {
+    const chosen = document.documentElement.getAttribute("data-theme");
+    if (chosen) return chosen;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function updateThemeButton() {
+    const btn = document.getElementById("theme-btn");
+    if (!btn) return;
+    const dark = effectiveTheme() === "dark";
+    btn.textContent = dark ? "Light" : "Dark";
+    btn.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+  }
+
+  function setTheme(mode) {  // "light", "dark" or "auto"
+    if (mode === "light" || mode === "dark") {
+      document.documentElement.setAttribute("data-theme", mode);
+      write("local", THEME_KEY, mode);
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      write("local", THEME_KEY, null);
+    }
+    updateThemeButton();
+  }
+
+  // Apply the saved choice straight away, before the page is drawn (no flash)
+  const savedTheme = read("local", THEME_KEY);
+  if (savedTheme === "light" || savedTheme === "dark") document.documentElement.setAttribute("data-theme", savedTheme);
+  if (window.matchMedia) {
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateThemeButton);
+  }
+
+  // ---------- Top bar and bottom menu ----------
+
+  function buildTopbar(me) {
+    const bar = document.getElementById("topbar");
+    if (!bar) return;
+    clear(bar);
+    bar.appendChild(el("div", { class: "wrap topbar-inner" }, [
+      el("div", { class: "who" }, [
+        el("strong", { text: me.name }),
+        el("span", { class: "role", text: me.role === "caregiver" ? "Caregiver" : "Elder" }),
+      ]),
+      el("div", { class: "topbar-actions" }, [
+        el("button", { type: "button", class: "linkbtn", id: "theme-btn", onclick: function () { setTheme(effectiveTheme() === "dark" ? "light" : "dark"); } }),
+        el("button", { type: "button", class: "linkbtn", "aria-label": "Log out of Saathi", text: "Log out", onclick: logout }),
+      ]),
+    ]));
+    updateThemeButton();
+  }
+
+  function buildNav(me, page) {
+    const nav = document.getElementById("nav");
+    if (!nav) return;
+    clear(nav);
+    const links = [["today", "Today", "today.html"], ["medicines", "Medicines", "medicines.html"], ["assistant", "Ask Saathi", "assistant.html"]];
+    if (me.role === "caregiver") links.unshift(["dashboard", "Dashboard", "dashboard.html"]);
+    if (links.length === 4) nav.classList.add("four");
+    nav.appendChild(el("div", { class: "bottomnav-inner" }, links.map(function (link) {
+      return el("a", { href: link[2], text: link[1], "aria-current": link[0] === page ? "page" : null });
+    })));
+  }
+
+  // ---------- Starting a page ----------
+  // Saathi.start("today", function (main, me) { ... draw the page into main ... })
+
+  async function start(page, render) {
+    const main = document.getElementById("main");
+    if (!getToken()) { goLogin(); return; }
+    let me;
+    try {
+      me = await loadMe();
+    } catch (e) {
+      if (e.status !== 401) { clear(main); main.appendChild(message(e.message, "error")); }
+      return;
+    }
+    buildTopbar(me);
+    buildNav(me, page);
+    try {
+      await render(main, me);
+    } catch (e) {
+      if (e.status === 401) return;  // already sent to the login page
+      clear(main);
+      main.appendChild(message(e.message || "Something went wrong. Please try again.", "error"));
+    }
+  }
+
+  // ---------- Pages without a bottom menu: index and login ----------
+
+  // index.html: send each person to their first screen
+  async function home() {
+    const main = document.getElementById("main");
+    if (!getToken()) { goLogin(); return; }
+    try {
+      const me = await loadMe();
+      location.replace(me.role === "caregiver" ? "dashboard.html" : "today.html");
+    } catch (e) {
+      if (e.status === 401) return;
+      clear(main);
+      main.appendChild(el("div", { class: "stack" }, [
+        message(e.message, "error"),
+        button("Try again", "", function () { location.reload(); }),
+        el("a", { class: "btn btn-secondary", href: "login.html", text: "Go to log in" }),
+      ]));
+    }
+  }
+
+  // login.html: send the name and PIN, keep the token
+  function initLogin() {
+    const form = document.getElementById("login-form");
+    const errorBox = document.getElementById("login-error");
+    const submit = document.getElementById("login-button");
+    form.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      clear(errorBox);
+      const name = document.getElementById("name").value.trim();
+      const pin = document.getElementById("pin").value;
+      if (!name || !pin) {
+        errorBox.appendChild(message("Please type your name and your PIN.", "error"));
+        return;
+      }
+      submit.disabled = true;
+      submit.textContent = "Logging in...";
+      try {
+        const data = await api("/auth/token", { method: "POST", form: { username: name, password: pin }, noRedirect: true });
+        setToken(data.access_token);
+        location.href = "index.html";
+      } catch (e) {
+        const text = e.status === 401 ? "That name or PIN is not right. Please try again." : e.message;
+        errorBox.appendChild(message(text, "error"));
+        submit.disabled = false;
+        submit.textContent = "Log in";
+      }
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    const page = document.body.getAttribute("data-page");
+    if (page === "index") home();
+    if (page === "login") initLogin();
+  });
+
+  // What the pages (and later the phone app) can use
+  window.Saathi = {
+    api: api, el: el, clear: clear, badge: badge, statusBadge: statusBadge, message: message,
+    button: button, formatTime: formatTime, start: start, loadMe: loadMe,
+    getToken: getToken, setToken: setToken, logout: logout, setTheme: setTheme,
+  };
+})();

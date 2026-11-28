@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Log in - Saathi</title>
+  <link rel="stylesheet" href="css/app.css">
+  <script src="js/common.js"></script>
+</head>
+<body data-page="login">
+  <main id="main" class="wrap">
+    <div class="login-box">
+      <h1>Saathi</h1>
+      <p class="sub">Your medicine companion</p>
+      <form id="login-form" class="card" novalidate>
+        <div class="field">
+          <label for="name">Your name</label>
+          <input id="name" type="text" autocomplete="username" autocapitalize="words">
+        </div>
+        <div class="field">
+          <label for="pin">Your PIN</label>
+          <input id="pin" type="password" inputmode="numeric" autocomplete="current-password">
+        </div>
+        <div id="login-error"></div>
+        <button id="login-button" type="submit" class="btn btn-big">Log in</button>
+      </form>
+    </div>
+    <noscript><p>Saathi needs JavaScript. Please turn it on.</p></noscript>
+  </main>
+</body>
+</html>
