@@ -98,6 +98,15 @@ Saathi.start("assistant", function (main, me) {
 
   function unique(list) { return list.filter(function (x, i) { return list.indexOf(x) === i; }); }
 
+  // One line of "How I decided". A step is {by, what}. If a step arrives as plain text, or with a
+  // different field, we still show a sentence (and never an empty line).
+  function stepLine(step) {
+    const isText = typeof step === "string";
+    const sentence = (isText ? step : (step.what || step.text || step.title || step.tool)) || "Step done.";
+    const who = !isText && step.by ? WHO[step.by] || step.by : null;
+    return el("li", {}, [who ? Saathi.badge(who, "plain") : null, who ? " " : null, String(sentence)]);
+  }
+
   function planView(plan) {
     const askFlags = plan.flags.filter(function (f) { return f.severity === "ask_doctor"; });
     const infoFlags = plan.flags.filter(function (f) { return f.severity !== "ask_doctor"; });
@@ -120,6 +129,7 @@ Saathi.start("assistant", function (main, me) {
         parts.push(el("article", { class: "card card-flag" }, [
           el("h3", { text: f.title }),
           f.applies_to.length ? el("p", { class: "muted", text: "About: " + unique(f.applies_to).join(", ") }) : null,
+          f.detail ? el("p", { text: f.detail }) : null,
           el("p", { text: f.why }),
           el("p", {}, [el("strong", { text: "Ask: " }), f.question_for_doctor]),
         ]));
@@ -128,7 +138,12 @@ Saathi.start("assistant", function (main, me) {
       parts.push(el("p", { class: "note", text: "My simple checks found nothing to ask about. They only cover common medicines, so please still show this list to your doctor or pharmacist." }));
     }
     infoFlags.forEach(function (f) {
-      parts.push(el("article", { class: "card" }, [el("h3", { text: "Good to know: " + f.title }), el("p", { text: f.why })]));
+      parts.push(el("article", { class: "card" }, [
+        el("h3", { text: "Good to know: " + f.title }),
+        f.applies_to.length ? el("p", { class: "muted", text: "About: " + unique(f.applies_to).join(", ") }) : null,
+        f.detail ? el("p", { text: f.detail }) : null,
+        el("p", { text: f.why }),
+      ]));
     });
 
     // The medicines I understood, with times and precautions
@@ -141,12 +156,18 @@ Saathi.start("assistant", function (main, me) {
       plan.items.forEach(function (item) { parts.push(itemCard(item)); });
     }
 
-    // How I decided (collapsed)
+    // Medicines that were already on the list: the rules checked the plan together with them
+    if (plan.existing_medicines && plan.existing_medicines.length) {
+      parts.push(el("p", { class: "note" }, [
+        el("strong", { text: "Already on your list: " }),
+        plan.existing_medicines.join(", ") + ". These were checked together with this plan.",
+      ]));
+    }
+
+    // How I decided (collapsed). Every step shows who did it and what was done; never an empty line.
     parts.push(el("details", {}, [
       el("summary", { text: "How I decided" }),
-      el("ol", {}, plan.steps.map(function (step) {
-        return el("li", {}, [Saathi.badge(WHO[step.by] || step.by, "plain"), " ", step.what]);
-      })),
+      el("ol", {}, plan.steps.map(stepLine)),
     ]));
 
     parts.push(el("p", { class: "muted small", text: plan.disclaimer }));

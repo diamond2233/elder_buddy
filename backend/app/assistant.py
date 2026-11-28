@@ -184,8 +184,10 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
     # a) What the household already takes (so clashes with old medicines are caught too)
     existing = db.scalars(select(Medicine).where(
         Medicine.household_id == user.household_id, Medicine.active == True)).all()  # noqa: E712
+    existing_names = [m.name for m in existing]
     steps.append({"tool": "get_current_medicines", "by": "app",
-                  "what": f"Looked at the {_plural(len(existing), 'medicine')} already in your list."})
+                  "what": (f"Looked at your list. It already has {_plural(len(existing), 'medicine')}: {', '.join(existing_names)}."
+                           if existing else "Looked at your list. It has no medicines yet.")})
 
     # b) Understand the words: AI first, keyword reader if the AI is not available.
     #    Names of family members are removed before anything is sent to the AI.
@@ -199,15 +201,19 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
         kept = [r for r in raw if " ".join(r["name_as_said"].lower().split()) in wanted]
         dropped = len(raw) - len(kept)
         raw = kept
-        what = f"The AI read your words and found {_plural(len(raw), 'medicine')}."
+        found = ", ".join(r["name_as_said"] for r in raw)
+        what = (f"The AI read what you typed and found {_plural(len(raw), 'medicine')}" + (f": {found}." if raw else ".")
+                + " It only reads the words. It did not choose any dose, time or safety check.")
         if dropped:
             what += f" {_plural(dropped, 'item')} not found in your words {'was' if dropped == 1 else 'were'} ignored."
         steps.append({"tool": "understand_goal", "by": "ai", "what": what})
     except llm.LLMUnavailable:
         raw = keyword_reader(safe_text)
         source = "fallback"
+        found = ", ".join(r["name_as_said"] for r in raw)
         steps.append({"tool": "understand_goal", "by": "app",
-                      "what": f"The AI was not available, so a simple keyword reader found {_plural(len(raw), 'medicine')}."})
+                      "what": ("The AI was not available, so a simple keyword reader looked for known medicine names in what you typed. "
+                               f"It found {_plural(len(raw), 'medicine')}" + (f": {found}." if raw else "."))})
 
     # c) Match each name to the known-medicine list
     items = []
@@ -226,8 +232,10 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
                       "as_needed": bool(r.get("as_needed")) or _as_needed_near(safe_text, name),
                       "_per_day": r.get("times_per_day"), "_words": r.get("time_words")})
     known = sum(1 for i in items if i["recognised"])
+    unknown = [i["name_as_said"] for i in items if not i["recognised"]]
     steps.append({"tool": "match_medicines", "by": "rules",
-                  "what": f"Matched {known} of {_plural(len(items), 'name')} to the list of known medicines."})
+                  "what": f"Matched {known} of {_plural(len(items), 'name')} to the list of known medicines."
+                          + (f" I cannot check these names: {', '.join(unknown)}." if unknown else "")})
 
     # d) Safety rules (plain code) on new + existing medicines
     check_items = [_existing_entry(m) for m in existing]
@@ -237,7 +245,16 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
     flags = rules.check_plan(check_items)
     n_ask = sum(1 for f in flags if f["severity"] == "ask_doctor")
     steps.append({"tool": "check_safety_rules", "by": "rules",
-                  "what": f"Checked a fixed rules table. {_plural(n_ask, 'item')} to ask your doctor or pharmacist about."})
+                  "what": ("Checked the plan against a fixed rules table (plain code, not AI), together with "
+                           + (f"the {_plural(len(existing), 'medicine')} already on your list." if existing else "your list, which is empty."))})
+    for flag in flags:  # one step for each flag: which rule fired, and for which medicines
+        about = ", ".join(flag["applies_to"]) if flag["applies_to"] else "what you typed"
+        kind = "Rule" if flag["severity"] == "ask_doctor" else "Note"
+        steps.append({"tool": "rule_fired", "by": "rules",
+                      "what": f"{kind} {flag['rule_id']}: {flag['title']}. It is about: {about}."})
+    if not flags:
+        steps.append({"tool": "rule_fired", "by": "rules",
+                      "what": "No rule fired. The rules only cover common medicines, so please still show this list to your doctor or pharmacist."})
 
     # e) Suggested times and short precautions
     all_generics = [c["generic"] for c in check_items if c["generic"]]
@@ -249,7 +266,8 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
         item["precautions"], item["with_food"] = rules.precautions_for(group, item["generic_name"])
     n_needed = sum(1 for i in items if i["as_needed"])
     steps.append({"tool": "suggest_times_and_precautions", "by": "rules",
-                  "what": "Suggested times and added short precautions."
+                  "what": "The rules table suggested times and added short precautions. Times are only suggestions. "
+                          "Doses are only what you typed: nothing was suggested."
                           + (f" {_plural(n_needed, 'medicine')} marked 'only when needed' (no times, no reminders)." if n_needed else "")})
 
     # f) A short summary: AI if it is working, otherwise a fixed sentence
@@ -264,12 +282,15 @@ def build_plan(db: Session, user: User, goal_text: str) -> dict:
         except llm.LLMUnavailable:
             pass
     steps.append({"tool": "write_summary", "by": by,
-                  "what": "Wrote a short summary." if by == "ai" else "Used a fixed summary sentence."})
+                  "what": ("The AI wrote the short summary. It was given only counts and the flag titles, not names or doses."
+                           if by == "ai" else "Used a fixed summary sentence.")})
 
     # g) Save the draft. It stays 'pending' until a caregiver decides.
-    steps.append({"tool": "wait_for_approval", "by": "app", "what": "Waiting for caregiver approval"})
+    steps.append({"tool": "wait_for_approval", "by": "app",
+                  "what": "Waiting for caregiver approval. Nothing is saved or scheduled until a caregiver taps Approve."})
     plan = {
         "summary": summary, "source": source, "items": items, "flags": flags,
+        "existing_medicines": existing_names,  # already on the list, and checked together with this plan
         "doctor_questions": list(dict.fromkeys(f["question_for_doctor"] for f in flags)),
         "needs_acknowledgement": n_ask > 0, "times_note": TIMES_NOTE,
         "steps": steps, "disclaimer": DISCLAIMER,
@@ -299,13 +320,15 @@ def approve_plan(db: Session, user: User, plan_id: int, acknowledged: bool) -> d
     if any(f["severity"] == "ask_doctor" for f in plan["flags"]) and not acknowledged:
         raise HTTPException(400, ACK_MESSAGE)
 
-    taken_names = {m.name.lower() for m in db.scalars(select(Medicine).where(
-        Medicine.household_id == user.household_id, Medicine.active == True))}  # noqa: E712
+    # What is already on the list (the same check as rule R13 "Already on your list": same name or same generic)
+    on_list = [_existing_entry(m) for m in db.scalars(select(Medicine).where(
+        Medicine.household_id == user.household_id, Medicine.active == True))]  # noqa: E712
     created, skipped = [], []
     for item in plan["items"]:
         name = item["name_as_said"].strip()
         name = name[:1].upper() + name[1:]
-        if name.lower() in taken_names:  # same name already in the list: do not add it twice
+        entry = {"name": name, "generic": item.get("generic_name")}
+        if any(rules.same_medicine(entry, old) for old in on_list):  # do not add the same medicine twice
             skipped.append({"name": name, "reason": "Already in your medicine list"})
             continue
         med = Medicine(
@@ -315,7 +338,7 @@ def approve_plan(db: Session, user: User, plan_id: int, acknowledged: bool) -> d
             as_needed=bool(item.get("as_needed")),  # (plans saved before this option have no such key)
             times=[ScheduleTime(time_of_day=t) for t in ([] if item.get("as_needed") else item["times"])])
         db.add(med)
-        taken_names.add(name.lower())
+        on_list.append(entry)  # so the same medicine typed twice is only added once
         created.append(med)
 
     row.status = "approved"

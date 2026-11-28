@@ -1,4 +1,4 @@
-﻿"""Tests for the assistant. The AI is faked, so no network and no API key are needed."""
+"""Tests for the assistant. The AI is faked, so no network and no API key are needed."""
 import httpx
 import pytest
 
@@ -179,8 +179,9 @@ def test_plan_has_all_parts(client, family, ai):
     assert plan["source"] == "ai" and plan["summary"] == "AI summary."
     assert plan["status"] == "pending"
     assert [s["tool"] for s in plan["steps"]][0] == "get_current_medicines"
-    assert plan["steps"][-1] == {"tool": "wait_for_approval", "by": "app",
-                                 "what": "Waiting for caregiver approval"}
+    last = plan["steps"][-1]
+    assert (last["tool"], last["by"]) == ("wait_for_approval", "app")
+    assert last["what"].startswith("Waiting for caregiver approval") and "until a caregiver taps Approve" in last["what"]
     assert "does not give medical advice" in plan["disclaimer"]
 
 
@@ -456,3 +457,205 @@ def test_llm_reads_the_as_needed_flag(gemini, monkeypatch):
     monkeypatch.setattr(httpx, "post", lambda *a, **k: FakeResponse(200, reply))
     result = real_extract("ibuprofen when needed, metformin")
     assert [m["as_needed"] for m in result] == [True, False]       # missing = False
+
+
+# ---------- P8-fix: repeat flag, explanation steps, and which medicines a flag is about ----------
+
+from pathlib import Path  # noqa: E402
+
+
+def plain(names):
+    """'Ibuprofen (already on your list)' -> 'ibuprofen'"""
+    return [n.replace(rules.ON_LIST, "").strip().lower() for n in names]
+
+
+def rule_flags(items, rule_id):
+    return [f for f in rules.check_plan(items) if f["rule_id"] == rule_id]
+
+
+def entry(name, existing=False, dose="5 mg"):
+    generic = rules.lookup_generic(name)
+    return {"name": name, "generic": generic, "group": rules.DRUGS.get(generic), "dose_text": dose, "existing": existing}
+
+
+# --- Bug 1: "Possible repeat medicine" must not fire for medicines of different families
+
+def test_amlodipine_and_metformin_are_not_a_repeat():
+    flags = rules.check_plan([entry("Amlodipine"), entry("Metformin", dose="500 mg")])
+    assert flags == []                                   # BP medicine + diabetes medicine: nothing to flag
+
+
+def test_a_medicine_already_on_the_list_is_not_called_a_repeat_or_same_family(client, family, ai):
+    # The household ALREADY has both (this is what made the old flag fire).
+    add_medicine(client, family["carer"], name="Amlodipine", strength="5 mg")
+    add_medicine(client, family["carer"], name="Metformin", strength="500 mg")
+    plan = make_plan(client, family["elder"], "amlodipine 5 mg and metformin 500 mg",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    assert "R9" not in flag_ids(plan)                    # no "possible repeat" and no "same family"
+    (note,) = [f for f in plan["flags"] if f["rule_id"] == "R13"]
+    assert note["severity"] == "info" and note["title"] == "Already on your list"
+    assert plain(note["applies_to"]) == ["amlodipine", "metformin"]
+    assert all(n.endswith("(already on your list)") for n in note["applies_to"])
+    assert plan["needs_acknowledgement"] is False        # only a note: nothing to tick before Approve
+
+
+def test_the_same_medicine_typed_twice_is_a_repeat():
+    (flag,) = rule_flags([entry("Amlodipine"), entry("Amlodipine")], "R9")
+    assert plain(flag["applies_to"]) == ["amlodipine"] and flag["severity"] == "ask_doctor"
+
+
+def test_two_medicines_of_the_same_family_are_flagged():
+    (flag,) = rule_flags([entry("Amlodipine"), entry("Nifedipine")], "R9")   # both calcium channel blockers
+    assert plain(flag["applies_to"]) == ["amlodipine", "nifedipine"]
+    for pair in (("Losartan", "Telmisartan"), ("Enalapril", "Ramipril"), ("Atorvastatin", "Rosuvastatin")):
+        assert rule_flags([entry(pair[0]), entry(pair[1])], "R9"), pair
+
+
+def test_a_new_medicine_of_the_same_family_as_one_already_on_the_list_is_flagged():
+    flags = rule_flags([entry("Amlodipine", existing=True), entry("Nifedipine")], "R9")
+    assert plain(flags[0]["applies_to"]) == ["amlodipine", "nifedipine"]
+    assert flags[0]["applies_to"][0] == "Amlodipine (already on your list)"
+
+
+def test_unknown_medicines_are_not_treated_as_one_family():
+    flags = rules.check_plan([entry("BP tablet"), entry("sugar tablet")])
+    assert {f["rule_id"] for f in flags} == {"R10"}      # "I cannot check this one", but never "repeat"
+
+
+# --- Bug 2: every step shows a sentence
+
+def all_steps_are_sentences(plan):
+    assert plan["steps"], "no steps"
+    for step in plan["steps"]:
+        assert isinstance(step, dict) and step["by"] in ("ai", "rules", "app") and step["tool"]
+        assert isinstance(step["what"], str) and len(step["what"].strip()) > 10, step
+
+
+def test_every_step_is_a_non_empty_sentence_in_every_situation(client, family, ai):
+    # 1. the AI works, with flags
+    plan = make_plan(client, family["elder"], "ibuprofen 400 mg and telmisartan 40 mg",
+                     [item("ibuprofen", "400 mg"), item("telmisartan", "40 mg")], ai)
+    all_steps_are_sentences(plan)
+    # 2. no flags at all
+    plan = make_plan(client, family["elder"], "zinc 20 mg", [item("zinc", "20 mg")], ai)
+    all_steps_are_sentences(plan)
+    # 3. the AI is down (keyword reader)
+    ai.down = True
+    all_steps_are_sentences(make_plan(client, family["elder"], "I take metformin 500 mg twice daily"))
+    # 4. nothing understood
+    ai.down = False
+    all_steps_are_sentences(make_plan(client, family["elder"], "I want to feel better", [], ai))
+    # 5. the plan read back from the server later has the same steps
+    stored = client.get(f"/assistant/plans/{plan['id']}", headers=family["elder"]).json()
+    assert stored["steps"] == plan["steps"]
+    all_steps_are_sentences(stored)
+
+
+def test_the_steps_say_what_really_happened(client, family, ai):
+    plan = make_plan(client, family["elder"], "ibuprofen 400 mg and telmisartan 40 mg",
+                     [item("ibuprofen", "400 mg"), item("telmisartan", "40 mg")], ai)
+    text = {s["tool"]: [] for s in plan["steps"]}
+    for s in plan["steps"]:
+        text[s["tool"]].append(s["what"])
+    assert "ibuprofen, telmisartan" in text["understand_goal"][0]               # what the AI read
+    assert "did not choose any dose, time or safety check" in text["understand_goal"][0]
+    assert "fixed rules table (plain code, not AI)" in text["check_safety_rules"][0]
+    (fired,) = text["rule_fired"]                                                # which rule fired, for what
+    assert fired.startswith("Rule R1: Pain-relief tablets and blood pressure medicines.")
+    assert "ibuprofen" in fired and "telmisartan" in fired
+    assert "Doses are only what you typed" in text["suggest_times_and_precautions"][0]
+    assert "until a caregiver taps Approve" in text["wait_for_approval"][0]
+    assert [s["by"] for s in plan["steps"] if s["tool"] == "rule_fired"] == ["rules"]
+    assert [s["by"] for s in plan["steps"] if s["tool"] == "understand_goal"] == ["ai"]
+    # a plan with no flag says so, honestly
+    plan = make_plan(client, family["elder"], "paracetamol 500 mg", [item("paracetamol", "500 mg")], ai)
+    assert any("No rule fired" in s["what"] for s in plan["steps"])
+
+
+def test_the_page_shows_a_sentence_even_for_odd_steps():
+    """Run the page's stepLine function with stand-ins and feed it odd steps."""
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = Path(__file__).resolve().parent / "web_steps_check.mjs"
+    result = subprocess.run([node, "--no-warnings", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "step lines ok" in result.stdout
+
+
+# --- Bug 3: which medicines a flag is about
+
+def test_flags_name_existing_medicines_and_label_them(client, family, ai):
+    for name in ("Ibuprofen", "Zinc", "Atorvastatin"):
+        add_medicine(client, family["carer"], name=name, strength="10 mg")
+    plan = make_plan(client, family["elder"], "amlodipine 5 mg and metformin 500 mg",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    r1 = next(f for f in plan["flags"] if f["rule_id"] == "R1")
+    assert r1["applies_to"] == ["Ibuprofen (already on your list)", "amlodipine"]   # existing ones are labelled
+    assert sorted(plan["existing_medicines"]) == ["Atorvastatin", "Ibuprofen", "Zinc"]   # shown as "Already on your list"
+
+
+def test_existing_medicines_alone_are_not_flagged_again(client, family, ai):
+    # Ibuprofen and a BP medicine are both already on the list. A plan for paracetamol has nothing to do with them.
+    add_medicine(client, family["carer"], name="Ibuprofen", strength="400 mg")
+    add_medicine(client, family["carer"], name="Telmisartan", strength="40 mg")
+    plan = make_plan(client, family["elder"], "paracetamol 500 mg", [item("paracetamol", "500 mg")], ai)
+    assert "R1" not in flag_ids(plan)
+    assert plan["flags"] == []
+
+
+def test_five_or_more_counts_each_medicine_once_and_shows_the_names(client, family, ai):
+    for name in ("Atorvastatin", "Ibuprofen", "Zinc"):
+        add_medicine(client, family["carer"], name=name, strength="10 mg")
+    plan = make_plan(client, family["elder"], "amlodipine 5 mg and metformin 500 mg",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    flag = next(f for f in plan["flags"] if f["rule_id"] == "R12")                 # 3 on the list + 2 typed = 5
+    assert plain(flag["applies_to"]) == ["atorvastatin", "ibuprofen", "zinc", "amlodipine", "metformin"]
+    assert flag["detail"] == ("I counted 5 medicines: Atorvastatin (already on your list), Ibuprofen (already on your list), "
+                              "Zinc (already on your list), amlodipine, metformin.")
+
+
+def test_a_medicine_that_is_both_typed_and_on_the_list_is_counted_once(client, family, ai):
+    for name in ("Amlodipine", "Metformin", "Zinc", "Atorvastatin"):                  # 4 on the list
+        add_medicine(client, family["carer"], name=name, strength="10 mg")
+    plan = make_plan(client, family["elder"], "amlodipine 5 mg and metformin 500 mg",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    # 4 different medicines in total (the typed two are the same as two already on the list): NOT "5 or more"
+    assert "R12" not in flag_ids(plan)
+
+
+def test_every_medicine_named_in_a_flag_is_listed_on_the_page(client, family, ai):
+    for name in ("Atorvastatin", "Ibuprofen", "Zinc", "Amlodipine", "Metformin"):     # like a household with 5 medicines
+        add_medicine(client, family["carer"], name=name, strength="10 mg")
+    plan = make_plan(client, family["elder"], "amlodipine 5 mg and metformin 500 mg twice a day",
+                     [item("amlodipine", "5 mg"), item("metformin", "500 mg")], ai)
+    understood = {i["name_as_said"].lower() for i in plan["items"]}
+    on_list = {n.lower() for n in plan["existing_medicines"]}
+    assert plan["flags"]                                                              # there are flags to check
+    for flag in plan["flags"]:
+        assert flag["applies_to"], flag["rule_id"]
+        for label, base in zip(flag["applies_to"], plain(flag["applies_to"])):
+            assert base in understood | on_list, f"{flag['rule_id']} mentions {label}, which is not shown on the page"
+            # a label means: on the list and NOT one of the typed medicines
+            if label.endswith("(already on your list)"):
+                assert base in on_list
+            else:
+                assert base in understood
+
+
+def test_approving_does_not_add_a_medicine_that_is_already_on_the_list_under_another_name(client, family, ai):
+    add_medicine(client, family["carer"], name="Amlodipine", strength="5 mg")
+    plan = make_plan(client, family["elder"], "Amlo 5 mg", [item("Amlo", "5 mg", generic_guess="amlodipine")], ai)
+    assert plan["items"][0]["generic_name"] == "amlodipine"
+    r = client.post(f"/assistant/plans/{plan['id']}/approve", json={"acknowledged": True}, headers=family["carer"]).json()
+    assert r["created"] == [] and r["skipped"][0]["name"] == "Amlo"
+    assert [m["name"] for m in client.get("/medicines", headers=family["elder"]).json()] == ["Amlodipine"]
+
+
+def test_the_page_shows_the_list_and_the_flag_details():
+    page = (Path(__file__).resolve().parent.parent / "web/js/assistant.js").read_text(encoding="utf-8")
+    assert "Already on your list: " in page and "plan.existing_medicines" in page
+    assert page.count("f.detail ?") == 2                  # ask-doctor cards and "good to know" cards show the detail line
+    assert "function stepLine(step)" in page and "plan.steps.map(stepLine)" in page
